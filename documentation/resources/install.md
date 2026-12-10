@@ -15,7 +15,7 @@ never removes an older one that is still on disk (each version's Habitat-managed
 under its own versioned path). See "Preserving Multiple Installed Versions" below for how each
 each platform is installed.
 
-Only chef-ice releases **newer than 19.4.50** are supported; older releases raise
+Only chef-ice releases **19.4.46.1 and newer** are supported; older releases raise
 `Chef::Exceptions::ValidationFailed` before anything is installed. With `download_url` and
 `version 'latest'` the version is unknown and the check is skipped. On macOS, `download_url`
 requires an explicit `version`.

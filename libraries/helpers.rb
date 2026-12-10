@@ -71,10 +71,10 @@ module ChefClientUpdaterEnterprise
     # rpm/deb/dmg post-install script. Must be root-owned and not group/world writable.
     CHEF_ENV_FILE = '/tmp/chef_env'
 
-    # Newest chef-ice release WITHOUT the installer fixes (settings via /tmp/chef_env
-    # or MSI properties, --skip-binlinking, side-by-side upgrades). Only newer
-    # releases are supported.
-    LAST_UNSUPPORTED_CHEF_ICE_VERSION = '19.4.50'
+    # Oldest chef-ice release with the installer fixes (settings via /tmp/chef_env
+    # or MSI properties, --skip-binlinking, side-by-side upgrades). This version
+    # and newer releases are supported.
+    MIN_SUPPORTED_CHEF_ICE_VERSION = '19.4.46.1'
 
     # macOS pkgutil receipt ids per native package name. Receipt ids are not derived
     # from the package name: chef-ice's DMG registers `io.chef.chef-ice.core`
@@ -547,7 +547,7 @@ module ChefClientUpdaterEnterprise
       end
     end
 
-    # Raises unless `version` is newer than LAST_UNSUPPORTED_CHEF_ICE_VERSION.
+    # Raises unless `version` is at least MIN_SUPPORTED_CHEF_ICE_VERSION.
     def unsupported_chef_ice_version!(version)
       # Chef::Exceptions::ValidationFailed is itself an ArgumentError, so only the
       # parse is guarded here.
@@ -557,12 +557,12 @@ module ChefClientUpdaterEnterprise
                  raise Chef::Exceptions::ValidationFailed,
                        "chef_client_updater_enterprise_install: '#{version}' is not a valid chef-ice version."
                end
-      return if parsed > Gem::Version.new(LAST_UNSUPPORTED_CHEF_ICE_VERSION)
+      return if parsed >= Gem::Version.new(MIN_SUPPORTED_CHEF_ICE_VERSION)
 
       raise Chef::Exceptions::ValidationFailed,
             "chef_client_updater_enterprise_install: chef-ice #{version} is not supported; " \
-            "releases up to #{LAST_UNSUPPORTED_CHEF_ICE_VERSION} predate the installer fixes " \
-            'this cookbook relies on. Install a newer release.'
+            "the minimum supported release is #{MIN_SUPPORTED_CHEF_ICE_VERSION}, which includes " \
+            'the installer fixes this cookbook relies on.'
     end
 
     # Repairs the current process's PATH on Windows so that plain executable

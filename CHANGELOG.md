@@ -4,7 +4,7 @@ This file is used to list changes made in each version of the chef_client_update
 
 ## Unreleased
 
-- install: hand chef-ice (releases newer than 19.4.50) to the native installer (`rpm_package`,
+- install: hand chef-ice (releases 19.4.46.1 and newer) to the native installer (`rpm_package`,
   `dpkg_package`, `dmg_package`, `windows_package`), which runs migrate-ice itself
 - install: pass installer settings via `/tmp/chef_env` (Linux/macOS) or MSI properties (Windows);
   `manage_binlinks false` sends `CHEF_SKIP_BINLINKING`, and `CHEF_SKIP_OLD_RELEASE_REMOVAL` is always

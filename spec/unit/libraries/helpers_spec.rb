@@ -684,14 +684,14 @@ describe ChefClientUpdaterEnterprise::Helpers do
   end
 
   describe '#unsupported_chef_ice_version!' do
-    %w(19.3.15 19.4.50).each do |v|
+    %w(19.3.15 19.4.46 19.4.46.0).each do |v|
       it "rejects #{v} as unsupported" do
         expect { host.unsupported_chef_ice_version!(v) }
           .to raise_error(Chef::Exceptions::ValidationFailed, /chef-ice #{Regexp.escape(v)} is not supported/)
       end
     end
 
-    %w(19.4.51 19.4.61 20.0.0).each do |v|
+    %w(19.4.46.1 19.4.50 19.4.51 19.4.61 20.0.0).each do |v|
       it "accepts #{v}" do
         expect { host.unsupported_chef_ice_version!(v) }.not_to raise_error
       end

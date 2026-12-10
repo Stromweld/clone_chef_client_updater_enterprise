@@ -45,8 +45,12 @@ describe 'chef_client_updater_enterprise_scheduler_reconvergence' do
       pkg = hab_pkg
 
       converge_resource do
-        chef_client_cron 'chef-client'
-        chef_client_systemd_timer 'chef-client'
+        chef_client_cron 'chef-client' do
+          chef_binary_path ''
+        end
+        chef_client_systemd_timer 'chef-client' do
+          chef_binary_path ''
+        end
 
         chef_client_updater_enterprise_scheduler_reconvergence 'default' do
           habitat_package pkg
@@ -89,7 +93,9 @@ describe 'chef_client_updater_enterprise_scheduler_reconvergence' do
       pkg = hab_pkg
 
       chef_run = converge_resource do
-        chef_client_cron 'chef-client'
+        chef_client_cron 'chef-client' do
+          chef_binary_path ''
+        end
 
         chef_client_updater_enterprise_scheduler_reconvergence 'default' do
           habitat_package pkg

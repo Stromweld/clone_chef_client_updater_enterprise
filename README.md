@@ -6,7 +6,7 @@ Installs and manages Chef Infra Client via `chef-ice` native OS packages resolve
 
 Chef Infra Client >= 17.0 (required for the `use` partial DSL).
 
-chef-ice releases **newer than 19.4.50** on Linux (rpm/deb), macOS (dmg) and Windows (msi). Older
+chef-ice releases **19.4.46.1 and newer** on Linux (rpm/deb), macOS (dmg) and Windows (msi). Older
 releases are refused before anything is installed. The version you migrate from (any omnibus Chef
 Infra Client) does not matter. With `download_url` and `version 'latest'` the version is unknown and
 the check is skipped; on macOS `download_url` needs an explicit `version`.

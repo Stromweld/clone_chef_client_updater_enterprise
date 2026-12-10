@@ -175,10 +175,10 @@ they live in `not_if`/`only_if` guards and `lazy {}` blocks.
 
 ## Install: Native Installers Own the Migration
 
-**Supported releases are strictly newer than 19.4.50** (`Helpers::LAST_UNSUPPORTED_CHEF_ICE_VERSION`,
-enforced by `Helpers#unsupported_chef_ice_version!`). Releases up to 19.4.50 have installers that
-ignore the settings below and delete the previous version's Habitat directory, which this cookbook
-used to work around with `--noscripts`, Debian stub/restore and a direct `migrate-ice` `execute`.
+**Supported releases are 19.4.46.1 and newer** (`Helpers::MIN_SUPPORTED_CHEF_ICE_VERSION`,
+enforced by `Helpers#unsupported_chef_ice_version!`). Earlier releases have installers that ignore
+the settings below and delete the previous version's Habitat directory, which this cookbook used to
+work around with `--noscripts`, Debian stub/restore and a direct `migrate-ice` `execute`.
 Those workarounds are gone; do not reintroduce them, raise the floor instead. The gate raises
 before any package resource is declared. When the version is unknown (`download_url` with
 `version 'latest'`) the gate is skipped deliberately. The omnibus version being migrated from does

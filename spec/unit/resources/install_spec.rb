@@ -75,8 +75,12 @@ describe 'chef_client_updater_enterprise_install' do
       pinned = pinned_version
 
       converge_resource do
-        chef_client_cron 'chef-client'
-        chef_client_systemd_timer 'chef-client'
+        chef_client_cron 'chef-client' do
+          chef_binary_path ''
+        end
+        chef_client_systemd_timer 'chef-client' do
+          chef_binary_path ''
+        end
 
         chef_client_updater_enterprise_install 'chef-ice' do
           version pinned
@@ -524,15 +528,29 @@ describe 'chef_client_updater_enterprise_install' do
       expect(notified?(pkg, reconverge, :reconverge, :delayed)).to be true
     end
 
-    it 'refuses chef-ice releases up to 19.4.50' do
+    it 'refuses chef-ice releases older than the minimum supported version' do
       expect do
         converge_resource(platform: 'ubuntu', version: '24.04') do
           chef_client_updater_enterprise_install 'chef-ice' do
-            version '19.4.50'
-            download_url 'https://example.invalid/chef-ice-19.4.50-1_amd64.deb'
+            version '19.4.46'
+            download_url 'https://example.invalid/chef-ice-19.4.46-1_amd64.deb'
           end
         end
       end.to raise_error(Chef::Exceptions::ValidationFailed, /not supported/)
+    end
+
+    it 'accepts the minimum supported chef-ice release' do
+      stub_not_installed
+      run = converge_resource(platform: 'ubuntu', version: '24.04') do
+        chef_client_updater_enterprise_install 'chef-ice' do
+          version '19.4.46.1'
+          download_url 'https://example.invalid/chef-ice-19.4.46.1-1_amd64.deb'
+          manage_binlinks false
+          update_scheduler_resources false
+        end
+      end
+
+      expect(run.find_resource(:dpkg_package, 'chef-ice')).to_not be_nil
     end
 
     it "allows download_url with version 'latest' (version unknown, gate skipped)" do

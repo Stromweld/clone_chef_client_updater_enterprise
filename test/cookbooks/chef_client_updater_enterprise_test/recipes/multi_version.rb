@@ -9,17 +9,15 @@
 #   3. Binlink to the newest version present on disk
 #   4. Cleanup, keeping only that newest version
 #
-# TODO: only one chef-ice release newer than 19.4.50 (the cookbook's floor)
-# exists today: 19.4.56 on 'current'. Steps 1 and 2 therefore resolve to the same
-# version and this suite does not yet exercise two coexisting versions. Pin step 1
-# to an older qualifying release once a second one ships.
+# Pin the first install to the minimum supported release so the next install of
+# 'latest' exercises a real side-by-side upgrade when the channel has advanced.
 #
 # NOTE: step 2 makes the end state depend on the channel, so it is NOT pinned in
 # the verifier. test/integration/multi-version/default_test.rb queries the
 # Commercial Download API's /versions/latest endpoint for whatever `latest`
 # resolves to at verify time. Do not reintroduce a hardcoded
 # `expected_chef_ice_version` input for this suite.
-pinned_chef_ice_version = '19.4.56'
+pinned_chef_ice_version = '19.4.46.1'
 
 chef_client_updater_enterprise_install "install chef-ice #{pinned_chef_ice_version}" do
   version pinned_chef_ice_version

@@ -248,10 +248,10 @@ action :install do
     action :create
   end
 
-  # chef-ice releases up to and including 19.4.50 predate the installer fixes this
-  # resource relies on (settings passed to migrate-ice via /tmp/chef_env or MSI
-  # properties, skip-binlinking, side-by-side upgrades). Fail before touching the
-  # system rather than half-installing a release whose installer ignores them.
+  # chef-ice releases before 19.4.46.1 predate the installer fixes this resource
+  # relies on (settings passed to migrate-ice via /tmp/chef_env or MSI properties,
+  # skip-binlinking, side-by-side upgrades). Fail before touching the system rather
+  # than half-installing a release whose installer ignores them.
   unsupported_chef_ice_version!(pkg_version) if pkg_version
 
   # The fixed installers always run migrate-ice themselves. If THIS chef-client is
