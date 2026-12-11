@@ -74,6 +74,9 @@ describe 'chef_client_updater_enterprise_remove_omnibus' do
           allow(res).to receive_shell_out('pkgutil', '--pkg-info', r, exitstatus: rc)
         end
       end
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+        .to receive(:legacy_omnibus_symlinks).with('/usr/local/bin', '/opt/chef')
+        .and_return(['/usr/local/bin/knife'])
 
       converge_resource(platform: 'mac_os_x', version: '12') do
         chef_client_updater_enterprise_remove_omnibus 'purge legacy omnibus'
@@ -91,6 +94,10 @@ describe 'chef_client_updater_enterprise_remove_omnibus' do
 
     it "never forgets chef-ice's own receipt" do
       expect(chef_run.find_resource(:execute, 'pkgutil --forget io.chef.chef-ice.core')).to be_nil
+    end
+
+    it 'deletes the omnibus symlinks left in /usr/local/bin' do
+      expect(chef_run).to delete_link('/usr/local/bin/knife')
     end
   end
 end

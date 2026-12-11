@@ -23,6 +23,8 @@ require 'json'
 require 'uri'
 require 'socket'
 require 'timeout'
+require 'tmpdir'
+require 'rexml/document'
 
 module ChefClientUpdaterEnterprise
   module Helpers
@@ -56,25 +58,9 @@ module ChefClientUpdaterEnterprise
       Timeout::Error,
     ].freeze
 
-    # Value passed as the `TARGETDIR` MSI property when installing chef-ice on
-    # Windows. MSI directory properties are required to carry a trailing
-    # backslash, and this MUST agree with the `C:\hab` root assumed by
-    # #hab_pkg_root and #chef_client_binlink_dir.
-    #
-    # Only chef-ice 19.3.15 and newer set TARGETDIR themselves (via a
-    # `SetTARGETDIR = [WindowsVolume]` custom action). On older MSIs Windows
-    # Installer resolves it from ROOTDRIVE — the fixed drive with the most free
-    # space — which is not necessarily the Windows volume.
-    WINDOWS_MSI_TARGETDIR = 'C:\\'
-
     # Settings file read (parsed, never sourced) and then deleted by the chef-ice
     # rpm/deb/dmg post-install script. Must be root-owned and not group/world writable.
     CHEF_ENV_FILE = '/tmp/chef_env'
-
-    # Oldest chef-ice release with the installer fixes (settings via /tmp/chef_env
-    # or MSI properties, --skip-binlinking, side-by-side upgrades). This version
-    # and newer releases are supported.
-    MIN_SUPPORTED_CHEF_ICE_VERSION = '19.4.46.1'
 
     # macOS pkgutil receipt ids per native package name. Receipt ids are not derived
     # from the package name: chef-ice's DMG registers `io.chef.chef-ice.core`
@@ -90,6 +76,62 @@ module ChefClientUpdaterEnterprise
       MACOS_PKG_RECEIPTS.fetch(pkg_name) { ["com.chef.#{pkg_name}"] }
     end
 
+    # Symlinks directly in `dir` that point into `omnibus_dir`. The macOS omnibus
+    # pkg links its binaries into /usr/local/bin and nothing removes them when the
+    # package is forgotten, so they dangle once /opt/chef is deleted.
+    def legacy_omnibus_symlinks(dir, omnibus_dir)
+      return [] unless ::File.directory?(dir)
+
+      prefix = "#{omnibus_dir}/"
+      ::Dir.children(dir).sort.map { |entry| ::File.join(dir, entry) }.select do |path|
+        ::File.symlink?(path) && ::File.readlink(path).start_with?(prefix)
+      end
+    end
+
+    # Reads chef-ice's concrete version from PackageInfo inside a downloaded DMG.
+    # Only the package metadata is expanded; the payload is never installed.
+    def macos_dmg_package_version(dmg_path)
+      ::Dir.mktmpdir('chef-ice-package-') do |tmpdir|
+        mountpoint = ::File.join(tmpdir, 'mount')
+        expanded = ::File.join(tmpdir, 'expanded')
+        ::Dir.mkdir(mountpoint)
+        attached = false
+        begin
+          shell_out_macos_package!('/usr/bin/hdiutil', 'attach', dmg_path,
+                                   '-nobrowse', '-readonly', '-mountpoint', mountpoint)
+          attached = true
+
+          packages = ::Dir.glob(::File.join(mountpoint, '*.pkg'))
+          unless packages.one?
+            raise Chef::Exceptions::ValidationFailed,
+                  'chef_client_updater_enterprise_install: the macOS DMG must contain exactly one .pkg.'
+          end
+
+          shell_out_macos_package!('/usr/sbin/pkgutil', '--expand', packages.first, expanded)
+          package_infos = ::Dir.glob(::File.join(expanded, '**', 'PackageInfo'))
+          versions = package_infos.filter_map do |path|
+            info = REXML::Document.new(::File.read(path)).root
+            info.attributes['version'] if info.name == 'pkg-info' && info.attributes['identifier'] == 'io.chef.chef-ice.core'
+          end.uniq
+
+          unless versions.one?
+            raise Chef::Exceptions::ValidationFailed,
+                  'chef_client_updater_enterprise_install: could not find a unique chef-ice version in the macOS DMG PackageInfo.'
+          end
+
+          versions.first
+        ensure
+          shell_out_macos_package!('/usr/bin/hdiutil', 'detach', mountpoint) if attached
+        end
+      end
+    end
+
+    def shell_out_macos_package!(*command)
+      shellout = Mixlib::ShellOut.new(*command, timeout: 120)
+      shellout.run_command
+      shellout.error!
+    end
+
     # Returns the full path to the hab binary, or nil if not found.
     def hab_binary
       if windows?
@@ -103,7 +145,8 @@ module ChefClientUpdaterEnterprise
         return
       end
 
-      candidates = ['/hab/bin/hab', '/bin/hab', '/usr/bin/hab', '/usr/local/bin/hab']
+      # /opt/hab/bin/hab is the macOS equivalent of /hab/bin/hab (the root volume is read-only).
+      candidates = ['/hab/bin/hab', '/opt/hab/bin/hab', '/bin/hab', '/usr/bin/hab', '/usr/local/bin/hab']
 
       candidates.each do |path|
         return path if ::File.executable?(path)
@@ -114,14 +157,53 @@ module ChefClientUpdaterEnterprise
     # Environment hash that accepts the Habitat license non-interactively.
     # Prevents hab CLI commands from blocking on an interactive prompt.
     def hab_env
-      { 'HAB_LICENSE' => 'accept-no-persist' }
+      env = { 'HAB_LICENSE' => 'accept-no-persist' }
+      env['FS_ROOT'] = windows_fs_root if windows?
+      env
+    end
+
+    def windows_machine_fs_root
+      require 'win32/registry'
+      ::Win32::Registry::HKEY_LOCAL_MACHINE.open(
+        'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+      ) { |reg| reg['FS_ROOT'] }
+    rescue LoadError, StandardError
+      nil
+    end
+
+    # Habitat uses FS_ROOT, then SystemDrive; hab.exe's location is not its store.
+    def windows_fs_root
+      configured = respond_to?(:new_resource) ? new_resource.windows_target_dir : nil
+      existing = [windows_machine_fs_root, ENV['FS_ROOT']].find { |value| !value.to_s.strip.empty? }
+      normalize = ->(value) { "#{value.tr('/', '\\').sub(/\\+\z/, '')}\\" }
+      system_root = normalize.call(ENV['SystemDrive'] || ENV['SYSTEMDRIVE'] || 'C:')
+      if configured && !existing && ::File.directory?("#{system_root.tr('\\', '/')}hab/pkgs")
+        existing = system_root
+      end
+      if configured && existing && !normalize.call(configured).casecmp?(normalize.call(existing))
+        raise Chef::Exceptions::ValidationFailed,
+              'windows_target_dir must agree with the existing FS_ROOT or Habitat store; relocating Habitat is not supported.'
+      end
+
+      root = configured || existing || ENV['SystemDrive'] || ENV['SYSTEMDRIVE'] || 'C:'
+      unless root.match?(%r{\A[A-Za-z]:(?:[\\/][\w .-]+)*[\\/]?\z}) &&
+             root.tr('\\', '/').split('/').none? { |part| %w(. ..).include?(part) }
+        raise Chef::Exceptions::ValidationFailed, 'Habitat FS_ROOT must be an absolute Windows filesystem path.'
+      end
+      normalize.call(root)
+    end
+
+    def windows_msi_target_option
+      root = windows_fs_root
+      root = "\"#{root}\\\"" if root.include?(' ')
+      "TARGETDIR=#{root}"
     end
 
     # Returns the platform-correct base path for a Habitat package.
     # pkg is in 'origin/name' form, e.g. 'chef/chef-infra-client'.
     def hab_pkg_root(pkg)
       if windows?
-        "C:/hab/pkgs/#{pkg}"
+        "#{windows_fs_root.tr('\\', '/')}hab/pkgs/#{pkg}"
       elsif platform?('mac_os_x')
         "/opt/hab/pkgs/#{pkg}"
       else
@@ -129,18 +211,16 @@ module ChefClientUpdaterEnterprise
       end
     end
 
-    # Returns the platform-correct directory `hab pkg binlink` writes chef-client's
-    # stable, version-independent binstub/symlink into. Shared by
-    # chef_client_updater_enterprise_binlinks (the `--dest` for `hab pkg binlink`) and
-    # chef_client_updater_enterprise_install (whose scheduler resource reconvergence relies
-    # on this path existing) so both stay in agreement on this path.
+    # Returns Habitat's platform-default binlink directory for chef-client. Shared by
+    # chef_client_updater_enterprise_binlinks and chef_client_updater_enterprise_install,
+    # whose scheduler resource reconvergence relies on the binlink being at this path.
     def chef_client_binlink_dir
       if windows?
-        'C:\hab\bin'
+        "#{windows_fs_root}hab\\bin"
       elsif platform?('mac_os_x')
         '/usr/local/bin'
       else
-        '/usr/bin'
+        '/bin'
       end
     end
 
@@ -159,7 +239,7 @@ module ChefClientUpdaterEnterprise
     #
     # On Linux/macOS this is the fully-versioned path *inside* the Habitat package,
     # because the binlink there is a bare symlink at a well-known, mutable location
-    # (/usr/bin/chef-client).
+    # (/bin/chef-client).
     #
     # Windows is deliberately the exception. `hab pkg binlink` does not create a
     # symlink there; it generates a .bat shim whose *contents* name the resolved,
@@ -259,7 +339,7 @@ module ChefClientUpdaterEnterprise
     def current_hab_ident(pkg)
       return unless (hab = hab_binary)
 
-      cmd = Mixlib::ShellOut.new("#{hab} pkg list #{pkg}", environment: hab_env)
+      cmd = Mixlib::ShellOut.new([hab, 'pkg', 'list', pkg], environment: hab_env)
       cmd.run_command
       return unless cmd.exitstatus.zero?
 
@@ -310,6 +390,20 @@ module ChefClientUpdaterEnterprise
     def download_api_platform_info
       platform = node['platform']
       [DOWNLOAD_API_PLATFORM_ALIASES.fetch(platform, platform), node['platform_version']]
+    end
+
+    # Ohai normalizes x64 on Windows but older releases pass the WMI SystemType
+    # through unchanged on Windows ARM. The Download API uses aarch64 for ARM64.
+    def download_api_architecture
+      machine = node['kernel']['machine']
+      case machine.to_s.downcase
+      when 'aarch64', 'arm64', 'arm64-based pc'
+        'aarch64'
+      when 'x86_64', 'amd64', 'x64-based pc'
+        'x86_64'
+      else
+        machine
+      end
     end
 
     # Queries Chef's Commercial Download API `metadata` endpoint and returns a
@@ -398,7 +492,7 @@ module ChefClientUpdaterEnterprise
 
         hint = case code
                when '403' then ' (check that license_key is valid and entitled to this product)'
-               when '400', '404' then ' (check product_name, version, channel and platform)'
+               when '400', '404' then ' (check product_name, version, channel, platform and architecture)'
                else ''
                end
         raise "Chef Commercial Download API returned HTTP #{code}#{hint}: " \
@@ -545,24 +639,6 @@ module ChefClientUpdaterEnterprise
         # Fallback
         ::File.expand_path('../..', RbConfig::CONFIG['bindir'])
       end
-    end
-
-    # Raises unless `version` is at least MIN_SUPPORTED_CHEF_ICE_VERSION.
-    def unsupported_chef_ice_version!(version)
-      # Chef::Exceptions::ValidationFailed is itself an ArgumentError, so only the
-      # parse is guarded here.
-      parsed = begin
-                 Gem::Version.new(version)
-               rescue ArgumentError
-                 raise Chef::Exceptions::ValidationFailed,
-                       "chef_client_updater_enterprise_install: '#{version}' is not a valid chef-ice version."
-               end
-      return if parsed >= Gem::Version.new(MIN_SUPPORTED_CHEF_ICE_VERSION)
-
-      raise Chef::Exceptions::ValidationFailed,
-            "chef_client_updater_enterprise_install: chef-ice #{version} is not supported; " \
-            "the minimum supported release is #{MIN_SUPPORTED_CHEF_ICE_VERSION}, which includes " \
-            'the installer fixes this cookbook relies on.'
     end
 
     # Repairs the current process's PATH on Windows so that plain executable

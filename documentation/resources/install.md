@@ -9,28 +9,29 @@ API](https://docs.chef.io/download/commercial/). No gem is installed at runtime 
 metadata dependencies — the lookup uses Chef's in-box `Chef::HTTP::Simple`, so it honors the same
 proxy configuration as `remote_file`.
 
-Side-by-side, multi-version installs are supported on every platform (RPM, deb, and MSI) while
+Side-by-side, multi-version installs are supported on Linux, Windows, and macOS while
 preserving any existing legacy omnibus Chef installation, and installing a newer `chef-ice` version
 never removes an older one that is still on disk (each version's Habitat-managed payload lives
 under its own versioned path). See "Preserving Multiple Installed Versions" below for how each
-each platform is installed.
+platform is installed.
 
-Only chef-ice releases **19.4.46.1 and newer** are supported; older releases raise
-`Chef::Exceptions::ValidationFailed` before anything is installed. With `download_url` and
-`version 'latest'` the version is unknown and the check is skipped. On macOS, `download_url`
-requires an explicit `version`.
+Only chef-ice releases **19.4.46.1 and newer** are supported. Older releases have installers that ignore
+the settings this cookbook passes and remove the previous release's Habitat directory. With `download_url` and
+`version 'latest'`, Linux and Windows leave idempotency to the native package resource and skip the
+installed-release check. On macOS, `dmg_package` cannot tell releases apart, so the resource reads
+the version from the downloaded DMG's `PackageInfo` to skip an already installed release and verify
+that the release was unpacked.
 
 A valid `license_key` is required whenever `download_url` is not set. The resource raises
 `Chef::Exceptions::ConfigurationError` at converge time if the key is missing or blank.
 
-Introduced: v0.1.0
-
 ## Actions
 
 - `:install` — Install the requested version if it is not already present (default). When
-  `version` is `'latest'`, the resolved artifact is always installed since the actual latest
-  version isn't known ahead of time; when a specific `version` is given, the resource is a no-op
-  if that exact version is already installed (native package or Habitat).
+  `version` is `'latest'`, the API path resolves the artifact at converge time. On macOS, a direct
+  `download_url` path also reads the version from the downloaded package metadata. In either case,
+  the resource is a no-op when that exact version is already present in Habitat; when a specific
+  `version` is given, it is likewise a no-op if that version is already installed.
 
 ## Properties
 
@@ -41,6 +42,7 @@ Introduced: v0.1.0
 | `channel` | String, Symbol | `:stable` | Release channel (`:stable` or `:current`). Accepts a String in any casing and coerces it to a Symbol, so `channel 'stable'` and `channel :stable` are equivalent. |
 | `habitat_package` | String | `'chef/chef-infra-client'` | Habitat package identifier used by the binlinks/reconvergence logic. Must be a bare `origin/name` ident. |
 | `product_name` | String | `'chef-ice'` | [Commercial Download API product key](https://docs.chef.io/download/commercial/#chef-product-names) and the native OS package name (rpm/deb/msi). |
+| `windows_target_dir` | String | Existing `FS_ROOT`, otherwise `SystemDrive` | Drive root for a new Windows Habitat install, e.g. `'D:\\'`. Must agree with an existing `FS_ROOT`. See [Windows installation drive](#windows-installation-drive). |
 | `download_dir` | String | `Chef::Config[:file_cache_path]` | Directory to stage downloaded packages before install. |
 | `download_url` | String | | Direct package URL, bypassing the Commercial Download API entirely. Use for airgapped environments or local file servers. When set, `license_key` is not required. Its path must end in `.rpm`, `.deb`, `.msi`, `.dmg` or `.pkg` — see [Package type is derived from the URL](#package-type-is-derived-from-the-url). |
 | `checksum` | String | | SHA256 checksum for the direct `download_url` package. Ignored when resolving via the Commercial Download API, which supplies its own sha256. |
@@ -115,13 +117,47 @@ omnibus install is kept when `preserve_omnibus` is `true`.
 - **RHEL/SUSE family:** `rpm_package` from the downloaded file. chef-ice's `%preun` only acts on a
   full erase, so an upgrade leaves the previous version under `/hab/pkgs`.
 - **Debian family:** `dpkg_package` from the downloaded file.
-- **macOS:** `dmg_package` with `type 'pkg'`, mounting the volume `Chef Infra Client <version>`.
+- **macOS:** `dmg_package` with `type 'pkg'`, which attaches the image at
+  `/Volumes/Chef Infra Client <version>` and runs `installer`. The pkg's post-install script reads
+  `/tmp/chef_env` and runs `migrate-ice`, which installs under `/opt/hab` (the root volume is
+  read-only) and binlinks into `/usr/local/bin`. For a direct `download_url` with `version 'latest'`,
+  the resource temporarily mounts the DMG read-only and expands the package metadata to find its
+  version before installing; it does not expand or install the payload during this check.
 - **Windows:** `windows_package` (`installer_type :msi`, `timeout 1800`, since installs take 7-13
   minutes). All chef-ice MSIs share one `UpgradeCode`, so the new MSI replaces the old one in Programs
-  and Features; the old Habitat release stays under `C:\hab\pkgs` until `cleanup` removes it. `TARGETDIR=C:\` is
-  always passed so the payload lands under `C:\hab`.
+  and Features; the old Habitat release stays under `<root>\hab\pkgs` until `cleanup` removes it.
+  `TARGETDIR` is explicitly set to the resolved Habitat filesystem root.
 
-Each package resource is skipped when the target version is already present under `/hab/pkgs`.
+Each package resource is skipped when the target version is already present under `/hab/pkgs`
+(`/opt/hab/pkgs` on macOS).
+
+## Windows installation drive
+
+Habitat installs packages under `<filesystem root>\hab\pkgs`; the location of `hab.exe` does
+**not** determine that root. The cookbook reads Machine-scoped `FS_ROOT` first, then the current
+process's `FS_ROOT`, then `SystemDrive` (normally `C:`). `C:\` is only the fallback when neither
+root nor system drive is available. An existing Habitat install configured with `FS_ROOT=D:\`
+therefore installs and repairs with `TARGETDIR=D:\`, not `C:\`.
+
+For a new installation without `FS_ROOT`, choose a drive explicitly:
+
+```ruby
+chef_client_updater_enterprise_install 'chef-ice' do
+  windows_target_dir 'D:\\'
+end
+```
+
+This installs under `D:\hab`, persists Machine-scoped `FS_ROOT=D:\` for the installer and future
+`hab` commands, and uses the same root for package checks, binlinks, cleanup, and scheduler
+reconvergence. The persistent setting is machine-wide, not temporary installer configuration.
+Standalone resources also accept `windows_target_dir`, but normally read the persisted `FS_ROOT`
+without needing it repeated. Linux and macOS are unchanged.
+
+An explicit drive conflicting with an existing `FS_ROOT`, or an existing system-drive Habitat
+store when `FS_ROOT` is unset, raises an error; this is not a Habitat relocation tool. Configure
+the drive before the first install. Habitat treats `FS_ROOT` as an
+internal/testing override and warns that packages containing absolute paths may not work under
+a different root. Use an installer supporting non-system-drive Habitat roots.
 
 ## Incomplete releases and recovery
 
@@ -135,7 +171,7 @@ version but the release is incomplete (an interrupted migration), the next conve
 - **macOS:** `dmg_package` reinstalls the `.pkg`.
 - **Windows:** `windows_package` skips the registered MSI, so a guarded `execute` runs
   `msiexec /i "<msi>" REINSTALL=ALL REINSTALLMODE=vamus` with the same properties as the install
-  (`TARGETDIR=C:\`, `CHEF_SKIP_OLD_RELEASE_REMOVAL=1`, and `CHEF_PRESERVE_OMNIBUS=1` /
+  (`TARGETDIR=<resolved root>`, `CHEF_SKIP_OLD_RELEASE_REMOVAL=1`, and `CHEF_PRESERVE_OMNIBUS=1` /
   `CHEF_SKIP_BINLINKING=1` when they apply), logging to `<download_dir>\<product>-<version>-repair.log`.
   Exit codes 0 and 3010 (success, reboot required) are accepted.
 
@@ -149,6 +185,8 @@ named MSI that was then deleted, with `manage_binlinks` true and false.
 
 To repair by hand, from an elevated prompt, use an MSI of the same version named exactly as the
 recorded `PackageName`:
+
+The example below assumes Habitat is on `C:`; substitute the configured root for `TARGETDIR`.
 
 ```powershell
 msiexec /i "C:\path\to\<recorded PackageName>.msi" REINSTALL=ALL REINSTALLMODE=vamus TARGETDIR=C:\ CHEF_PRESERVE_OMNIBUS=1 CHEF_SKIP_OLD_RELEASE_REMOVAL=1 CHEF_SKIP_BINLINKING=1 /qn /norestart /l*v C:\chef-ice-repair.log
@@ -169,7 +207,7 @@ even when `CHEF_SKIP_OLD_RELEASE_REMOVAL=1` is passed.
   `CHEF_SKIP_OLD_RELEASE_REMOVAL`, `CHEF_FSTAB` (not on macOS) and `CHEF_LICENSE_KEY`. The installer reads and deletes it; this resource also deletes it at
   the end of its action. If the converge fails after the file is written but before the installer
   runs, it is left behind until the next install.
-- **Windows:** MSI properties `TARGETDIR=C:\`, `CHEF_PRESERVE_OMNIBUS=1`, `CHEF_SKIP_BINLINKING=1` and
+- **Windows:** MSI properties `TARGETDIR=<resolved Habitat root>`, `CHEF_PRESERVE_OMNIBUS=1`, `CHEF_SKIP_BINLINKING=1` and
   `CHEF_SKIP_OLD_RELEASE_REMOVAL=1`; the license key
   is set as a Machine environment variable only for the install, then removed.
 
@@ -250,16 +288,15 @@ Install a specific version with an explicit license key:
 
 ```ruby
 chef_client_updater_enterprise_install 'default' do
-  version '19.3.15'
+  version '19.4.46.1'
   license_key 'your-license-key-here'
 end
 ```
 
-Install from the current (unstable) channel without managing binlinks or scheduler reconvergence:
+Install from stable without managing binlinks or scheduler reconvergence:
 
 ```ruby
 chef_client_updater_enterprise_install 'default' do
-  channel :current
   manage_binlinks false
   update_scheduler_resources false
 end
@@ -272,7 +309,7 @@ Install multiple versions side-by-side without triggering binlink/reconvergence 
 
 ```ruby
 chef_client_updater_enterprise_install 'install older version' do
-  version '19.4.56'
+  version '19.4.46.1'
   manage_binlinks false
   update_scheduler_resources false
 end

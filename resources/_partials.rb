@@ -27,3 +27,9 @@ property :version, String,
          description: "Version to install. 'latest' (any casing) resolves to the latest release " \
                       'in the configured channel.',
          default: 'latest'
+
+property :windows_target_dir, String,
+         regex: %r{\A[A-Za-z]:[\\/]\z},
+         desired_state: false,
+         description: 'Windows filesystem drive root for a new Habitat install, e.g. D:\\. ' \
+                      'Defaults to FS_ROOT, then SystemDrive. Must agree with an existing FS_ROOT.'

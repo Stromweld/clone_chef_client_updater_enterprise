@@ -339,6 +339,7 @@ describe 'chef_client_updater_enterprise_install' do
 
     it 'installs the macOS .dmg with dmg_package as a pkg from the versioned volume' do
       run = converge_resource(platform: 'mac_os_x', version: '12') do
+        node.automatic['kernel']['machine'] = 'arm64'
         chef_client_updater_enterprise_install 'chef-ice' do
           version '19.4.61'
           license_key 'abc123'
@@ -353,14 +354,62 @@ describe 'chef_client_updater_enterprise_install' do
       expect(env_file_resource(run).content).to_not include('CHEF_FSTAB')
     end
 
-    it 'requires an explicit version for download_url on macOS' do
+    it 'lets the Download API report unavailable artifacts on Intel macOS' do
+      expect_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:commercial_artifact_metadata)
+        .with(hash_including(platform: 'mac_os_x', architecture: 'x86_64'))
+        .and_raise('Chef Commercial Download API returned HTTP 400: Product information not found.')
+
       expect do
         converge_resource(platform: 'mac_os_x', version: '12') do
+          node.automatic['kernel']['machine'] = 'x86_64'
           chef_client_updater_enterprise_install 'chef-ice' do
-            download_url 'https://example.invalid/chef-ice-19.4.61-1_arm64.dmg'
+            license_key 'abc123'
           end
         end
-      end.to raise_error(Chef::Exceptions::ValidationFailed, /explicit version/)
+      end.to raise_error(RuntimeError, /Chef Commercial Download API returned HTTP 400/)
+    end
+
+    it 'resolves a macOS download_url latest version before installing and verifying it' do
+      run = converge_resource(platform: 'mac_os_x', version: '12') do
+        node.automatic['kernel']['machine'] = 'arm64'
+        chef_client_updater_enterprise_install 'chef-ice' do
+          download_url 'https://example.invalid/chef-ice-latest_arm64.dmg'
+          manage_binlinks false
+          update_scheduler_resources false
+        end
+      end
+
+      resources = run.resource_collection.all_resources
+      resolve = resources.find { |r| r.to_s == 'ruby_block[resolve chef-ice version from downloaded macOS package]' }
+      package = resources.find { |r| r.resource_name == :dmg_package && r.name == 'chef-ice-download' }
+      verify = resources.find { |r| r.to_s == 'ruby_block[verify chef/chef-infra-client downloaded version release]' }
+
+      expect(resolve).to_not be_nil
+      expect(package).to_not be_nil
+      expect(verify).to_not be_nil
+      expect(resources.index(resolve)).to be < resources.index(package)
+      expect(resources.index(package)).to be < resources.index(verify)
+    end
+
+    it 'requests a stable aarch64 artifact on ARM Linux and passes it to dpkg' do
+      metadata = {
+        'url' => 'https://example.invalid/chef-ice-19.4.61-1_arm64.deb',
+        'sha256' => 'a' * 64,
+        'version' => '19.4.61',
+      }
+      expect_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:commercial_artifact_metadata)
+        .with(hash_including(platform: 'ubuntu', architecture: 'aarch64', channel: :stable))
+        .and_return(metadata)
+
+      run = converge_resource(platform: 'ubuntu', version: '24.04') do
+        node.automatic['kernel']['machine'] = 'aarch64'
+        chef_client_updater_enterprise_install 'chef-ice' do
+          license_key 'abc123'
+          manage_binlinks false
+        end
+      end
+
+      expect(run.find_resource(:dpkg_package, 'chef-ice').source).to end_with('chef-ice-19.4.61.deb')
     end
 
     it 'no longer runs migrate-ice itself' do
@@ -528,32 +577,7 @@ describe 'chef_client_updater_enterprise_install' do
       expect(notified?(pkg, reconverge, :reconverge, :delayed)).to be true
     end
 
-    it 'refuses chef-ice releases older than the minimum supported version' do
-      expect do
-        converge_resource(platform: 'ubuntu', version: '24.04') do
-          chef_client_updater_enterprise_install 'chef-ice' do
-            version '19.4.46'
-            download_url 'https://example.invalid/chef-ice-19.4.46-1_amd64.deb'
-          end
-        end
-      end.to raise_error(Chef::Exceptions::ValidationFailed, /not supported/)
-    end
-
-    it 'accepts the minimum supported chef-ice release' do
-      stub_not_installed
-      run = converge_resource(platform: 'ubuntu', version: '24.04') do
-        chef_client_updater_enterprise_install 'chef-ice' do
-          version '19.4.46.1'
-          download_url 'https://example.invalid/chef-ice-19.4.46.1-1_amd64.deb'
-          manage_binlinks false
-          update_scheduler_resources false
-        end
-      end
-
-      expect(run.find_resource(:dpkg_package, 'chef-ice')).to_not be_nil
-    end
-
-    it "allows download_url with version 'latest' (version unknown, gate skipped)" do
+    it "allows download_url with version 'latest' (version unknown)" do
       run = converge_resource(platform: 'ubuntu', version: '24.04') do
         chef_client_updater_enterprise_install 'chef-ice' do
           download_url 'https://example.invalid/chef-ice-latest_amd64.deb'
@@ -705,14 +729,12 @@ describe 'chef_client_updater_enterprise_install' do
     end
   end
 
-  # chef-ice MSIs older than 19.3.15 carry no SetTARGETDIR custom action, so
-  # Windows Installer resolves TARGETDIR from ROOTDRIVE (the fixed drive with
-  # the most free space). Every path helper in this cookbook assumes C:\hab, and
-  # the MSI's own PostInstall.ps1 shells out to a hardcoded
-  # C:\hab\migration\bin\migrate-ice.exe, so an install anywhere else fails with
-  # a bare msiexec 1603.
+  # An explicit TARGETDIR prevents Windows Installer choosing the drive with
+  # most free space; it must agree with Habitat's FS_ROOT/SystemDrive resolution.
   context 'Windows msiexec options' do
     before do
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+        .to receive(:windows_machine_fs_root).and_return(nil)
       allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
         .to receive(:current_native_version).and_return(nil)
       allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
@@ -732,6 +754,29 @@ describe 'chef_client_updater_enterprise_install' do
       end
     end
 
+    it 'passes a Windows ARM request to the stable API and uses the returned MSI' do
+      metadata = {
+        'url' => 'https://example.invalid/chef-ice-19.4.61-1_arm64.msi',
+        'sha256' => 'a' * 64,
+        'version' => '19.4.61',
+      }
+      expect_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:commercial_artifact_metadata)
+        .with(hash_including(platform: 'windows', architecture: 'aarch64', channel: :stable))
+        .and_return(metadata)
+
+      run = converge_resource(platform: 'windows', version: '2022') do
+        node.automatic['kernel']['machine'] = 'ARM64-based PC'
+        chef_client_updater_enterprise_install 'chef-ice' do
+          license_key 'abc123'
+          manage_binlinks false
+        end
+      end
+
+      pkg = run.find_resource(:windows_package, 'chef-ice')
+      expect(pkg.source).to end_with('chef-ice-19.4.61.msi')
+      expect(pkg.installer_type).to eq(:msi)
+    end
+
     it 'declares no /tmp/chef_env cleanup on Windows' do
       names = windows_install.resource_collection.all_resources.map(&:to_s)
       expect(names.grep(/chef_env/)).to be_empty
@@ -741,6 +786,47 @@ describe 'chef_client_updater_enterprise_install' do
       pkg = windows_install.find_resource(:windows_package, 'chef-ice')
 
       expect(pkg.options).to include('TARGETDIR=C:\\')
+    end
+
+    it 'configures a new install drive consistently and persists FS_ROOT for later shells' do
+      run = windows_install(windows_target_dir: 'D:\\')
+      expect(run.find_resource(:windows_package, 'chef-ice').options).to include('TARGETDIR=D:\\')
+      env = run.find_resource(:windows_env, 'FS_ROOT for Habitat')
+      expect(env.key_name).to eq('FS_ROOT')
+      expect(env.value).to eq('D:\\')
+      expect(env.only_if.first.send(:evaluate)).to be true
+      expect(run.find_resource(:chef_client_updater_enterprise_binlinks, 'default').windows_target_dir).to eq('D:\\')
+      expect(run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default').windows_target_dir).to eq('D:\\')
+      expect(run.find_resource(:directory, 'D:\hab\bin')).not_to be_nil
+      command = run.find_resource(:execute, 'hab pkg binlink chef-client windows')
+      expect(command.environment['FS_ROOT']).to eq('D:\\')
+    end
+
+    it 'does not rewrite a persisted FS_ROOT on the next converge' do
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+        .to receive(:windows_machine_fs_root).and_return('D:\\')
+      env = windows_install.find_resource(:windows_env, 'FS_ROOT for Habitat')
+      expect(env.only_if.first.send(:evaluate)).to be false
+    end
+
+    it 'does not persist FS_ROOT for a default system-drive installation' do
+      env = windows_install.find_resource(:windows_env, 'FS_ROOT for Habitat')
+      expect(env.only_if.first.send(:evaluate)).to be false
+    end
+
+    it 'rejects a target that is not a drive root' do
+      expect { windows_install(windows_target_dir: 'D:\\hab') }
+        .to raise_error(Chef::Exceptions::ValidationFailed, /windows_target_dir/)
+    end
+
+    it 'uses an existing FS_ROOT for both installation and repair' do
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+        .to receive(:windows_machine_fs_root).and_return('E:\\')
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+        .to receive(:windows_msi_package_name).and_return(nil)
+      run = windows_install(version: '19.4.61', manage_binlinks: false)
+      expect(run.find_resource(:windows_package, 'chef-ice').options).to include('TARGETDIR=E:\\')
+      expect(run.find_resource(:execute, 'reinstall chef-ice 19.4.61').command).to include('TARGETDIR=E:\\')
     end
 
     it 'adds CHEF_PRESERVE_OMNIBUS only when preserve_omnibus is set' do

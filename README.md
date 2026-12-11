@@ -7,13 +7,19 @@ Installs and manages Chef Infra Client via `chef-ice` native OS packages resolve
 Chef Infra Client >= 17.0 (required for the `use` partial DSL).
 
 chef-ice releases **19.4.46.1 and newer** on Linux (rpm/deb), macOS (dmg) and Windows (msi). Older
-releases are refused before anything is installed. The version you migrate from (any omnibus Chef
-Infra Client) does not matter. With `download_url` and `version 'latest'` the version is unknown and
-the check is skipped; on macOS `download_url` needs an explicit `version`.
+releases are unsupported but not blocked by the cookbook; do not pin or mirror them. The version
+you migrate from (any omnibus Chef Infra Client) does not matter. With `download_url` and
+`version 'latest'`, macOS reads the version from the downloaded `.pkg` metadata for idempotency.
 
-> **Release blocker:** the newest `stable` chef-ice is currently 19.4.46, so the default (`stable`,
-> `latest`) install is refused until a newer stable build ships. The test cookbook temporarily uses
-> the `current` channel (19.4.56).
+The cookbook and its test suites use the `stable` channel by default.
+
+| Platform | Stable chef-ice architectures |
+| --- | --- |
+| Linux | `x86_64`, `aarch64` |
+| Windows | `x86_64`. The cookbook requests `aarch64` on Windows ARM64, but the native MSI has not been published yet. |
+| macOS 14+ | Apple Silicon (`arm64`) only. Intel Macs are not supported. |
+
+On macOS Habitat lives under `/opt/hab` and binlinks go to `/usr/local/bin`.
 
 ## Resources
 
@@ -85,6 +91,17 @@ KITCHEN_LOCAL_YAML=kitchen.dokken.yml kitchen converge
 # e.g. windows-2022 and rhel-9. Requires AWS credentials and a Chef license key.
 KITCHEN_LOCAL_YAML=kitchen.ec2.yml CHEF_LICENSE_KEY=<your-license-key> kitchen converge
 ```
+
+GitHub Actions (`.github/workflows/integration.yml`) runs Dokken suites on x86_64 Linux and
+ARM64 Ubuntu and AlmaLinux containers on a native ARM64 runner. The proxy jobs run on
+`ubuntu-latest`, `macos-latest`, and `windows-latest`, installing omnibus Chef 18 before converging
+to exercise migration. The `multi-version` suite runs on Dokken, where cleanup does not touch
+the runner's Workstation dependencies. It checks the latest stable install and skips the
+side-by-side upgrade until stable advances beyond the pinned baseline.
+
+The Windows matrix includes `windows-11-arm`, excluded until native stable ARM64 builds of
+chef-ice, Chef Workstation, and omnibus Chef 18 are available. Remove the matrix exclusion to
+enable those jobs.
 
 ## License
 

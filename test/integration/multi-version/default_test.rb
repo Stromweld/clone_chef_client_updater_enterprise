@@ -6,7 +6,7 @@
 # pinned chef-ice is installed first, then an UNPINNED `latest`;
 # binlinks are pointed at the newest version and cleanup keeps only that one.
 #
-# The third install is deliberately unpinned, so the version that must survive
+# The second install is deliberately unpinned, so the version that must survive
 # cleanup changes whenever a newer chef-ice is promoted to stable. Rather than
 # hardcoding it here (which rots silently until someone notices), this profile
 # asks the Commercial Download API what `latest` currently resolves to.
@@ -17,7 +17,17 @@ require 'uri'
 
 title 'multi-version upgrade verification'
 
-# Resolves the version `latest` currently points at for a product/channel.
+# Call the binlink by its full path because the remote shell may not have it in PATH.
+hab_root, chef_client =
+  if os.windows?
+    ['C:/hab', 'C:/hab/bin/chef-client.bat']
+  elsif os.darwin?
+    ['/opt/hab', '/usr/local/bin/chef-client']
+  else
+    ['/hab', '/bin/chef-client']
+  end
+
+# Resolves the latest stable chef-ice version.
 #
 # `/versions/latest` is used rather than `/metadata` because it takes no
 # platform parameters at all — the InSpec runner's own OS is irrelevant here and
@@ -27,10 +37,10 @@ title 'multi-version upgrade verification'
 # Returns nil on ANY failure so an unreachable API degrades to a visible skip
 # rather than a spurious cookbook failure. The license key is never placed in a
 # message or exception, only in the query string.
-def published_latest_version(channel, product, license_key)
+def published_latest_version(license_key)
   return if license_key.to_s.empty?
 
-  uri = URI("https://chefdownload-commercial.chef.io/#{channel}/#{product}/versions/latest")
+  uri = URI('https://chefdownload-commercial.chef.io/stable/chef-ice/versions/latest')
   uri.query = URI.encode_www_form('license_id' => license_key)
 
   response = Net::HTTP.get_response(uri)
@@ -42,30 +52,33 @@ rescue StandardError
   nil
 end
 
-# An explicit input still wins, so an airgapped or deliberately pinned run can
-# bypass the network call entirely. kitchen.yml does NOT pin it for this suite.
+# An explicit input lets an airgapped run bypass the network call.
+baseline = input('upgrade_baseline', value: nil)
 pinned = input('expected_chef_ice_version', value: nil)
 expected_version = pinned.is_a?(String) && !pinned.empty? ? pinned : nil
-expected_version ||= published_latest_version(
-  input('chef_ice_channel', value: 'current'),
-  'chef-ice',
-  ENV.fetch('CHEF_LICENSE_KEY', nil)
-)
+expected_version ||= published_latest_version(ENV.fetch('CHEF_LICENSE_KEY', nil))
 
-describe command('chef-client --version') do
-  its('exit_status') { should eq 0 }
-  its('stdout') { should match(/Chef Infra Client/) }
+if baseline && expected_version == baseline
+  describe 'side-by-side stable upgrade' do
+    skip "stable is still at the upgrade baseline (#{baseline}); no newer release to test"
+  end
 end
 
-if os.linux?
-  # Set once the recipe installs two distinct releases (see its TODO).
-  older_chef_ice_version = input('older_chef_ice_version', value: nil)
+describe command("#{chef_client} --version") do
+  its('exit_status') { should eq 0 }
+  its('stdout') { should match(/Chef Infra Client/) }
+  its('stdout') { should include(expected_version) } if expected_version
+end
 
-  # Discover what actually survived rather than trusting a hardcoded value, and
-  # additionally assert exactly ONE version directory remains (not just that a
-  # plausible-looking one exists), so an incomplete cleanup leaving several
-  # versions behind can't slip past this control.
-  retained_dirs = command('ls -1 /hab/pkgs/chef/chef-infra-client').stdout.split("\n").reject(&:empty?)
+if os.linux? || os.darwin? || os.windows?
+  pkg_root = "#{hab_root}/pkgs/chef/chef-infra-client"
+  installed =
+    if os.windows?
+      powershell("Get-ChildItem -Directory -Name '#{pkg_root}'")
+    else
+      command("ls -1 #{pkg_root}")
+    end
+  retained_dirs = installed.stdout.lines.map(&:strip).reject(&:empty?)
   retained_version = retained_dirs.grep(/\A\d+(\.\d+)*\z/).max_by { |v| Gem::Version.new(v) }
 
   describe retained_dirs do
@@ -77,10 +90,6 @@ if os.linux?
     it { should eq 1 }
   end
 
-  # This is the control the API query exists for. Every other assertion here is
-  # satisfied even if the unpinned third install silently no-ops: exactly one
-  # version would still remain, the binlink would still point at it, and the
-  # older version would still be gone — just at a stale release.
   describe 'retained chef-infra-client version vs latest published chef-ice' do
     if expected_version
       subject { retained_version }
@@ -91,29 +100,22 @@ if os.linux?
     end
   end
 
-  describe file('/usr/bin/chef-client') do
+  describe file(chef_client) do
     it { should exist }
-    it { should be_symlink }
-    its('link_path') { should include('/hab/pkgs/chef/chef-infra-client/') }
-    its('link_path') { should include(retained_version) } if retained_version
-  end
-
-  if retained_version
-    describe file("/hab/pkgs/chef/chef-infra-client/#{retained_version}") do
-      it { should exist }
-      it { should be_directory }
+    if os.windows?
+      if retained_version
+        its('content') { should match(%r{hab[\\/]pkgs[\\/]chef[\\/]chef-infra-client[\\/]#{Regexp.escape(retained_version)}[\\/]}) }
+      end
+    else
+      it { should be_symlink }
+      its('link_path') { should include("#{pkg_root}/") }
+      its('link_path') { should include("#{pkg_root}/#{retained_version}/") } if retained_version
     end
   end
 
-  if older_chef_ice_version
-    describe file("/hab/pkgs/chef/chef-infra-client/#{older_chef_ice_version}") do
+  if baseline && expected_version && expected_version != baseline
+    describe file("#{pkg_root}/#{baseline}") do
       it { should_not exist }
     end
-  end
-end
-
-if os.windows?
-  describe file('C:/hab/bin/chef-client.bat') do
-    it { should exist }
   end
 end

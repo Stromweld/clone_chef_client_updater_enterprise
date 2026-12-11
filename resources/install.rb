@@ -122,7 +122,6 @@ action_class do
     end
 
     api_platform, api_platform_version = download_api_platform_info
-
     commercial_artifact_metadata(
       product: new_resource.product_name,
       version: new_resource.version,
@@ -130,7 +129,7 @@ action_class do
       license_key: new_resource.license_key,
       platform: api_platform,
       platform_version: api_platform_version,
-      architecture: node['kernel']['machine'] == 'arm64' ? 'aarch64' : node['kernel']['machine']
+      architecture: download_api_architecture
     )
   end
 
@@ -150,6 +149,20 @@ action_class do
 end
 
 action :install do
+  if windows?
+    fs_root = windows_fs_root
+    # Persist the root so new shells and the MSI's Machine-scoped lookup agree.
+    windows_env 'FS_ROOT for Habitat' do
+      key_name 'FS_ROOT'
+      value fs_root
+      only_if do
+        system_root = "#{(ENV['SystemDrive'] || ENV['SYSTEMDRIVE'] || 'C:').sub(%r{[\\/]+\z}, '')}\\"
+        !fs_root.casecmp?(system_root) &&
+          !windows_machine_fs_root.to_s.tr('/', '\\').sub(/\\+\z/, '').casecmp?(fs_root.sub(/\\+\z/, ''))
+      end
+    end
+  end
+
   # return early if the requested version is already installed
   unless new_resource.version == 'latest'
     installed = current_installed_version(new_resource.product_name, new_resource.habitat_package)
@@ -178,6 +191,7 @@ action :install do
   chef_client_updater_enterprise_scheduler_reconvergence 'default' do
     habitat_package new_resource.habitat_package
     version new_resource.version
+    windows_target_dir new_resource.windows_target_dir if new_resource.windows_target_dir
     action :nothing
     only_if { new_resource.update_scheduler_resources }
   end
@@ -203,6 +217,8 @@ action :install do
     file_checksum = artifact['sha256']
     pkg_version = artifact['version']
   end
+  macos_direct_latest = platform?('mac_os_x') && new_resource.download_url && pkg_version.nil?
+  resolved_pkg_version = { value: pkg_version }
 
   # Downloads routinely fail for a few minutes after a new release appears: the
   # Commercial Download API advertises the version as soon as it is published, but
@@ -248,11 +264,13 @@ action :install do
     action :create
   end
 
-  # chef-ice releases before 19.4.46.1 predate the installer fixes this resource
-  # relies on (settings passed to migrate-ice via /tmp/chef_env or MSI properties,
-  # skip-binlinking, side-by-side upgrades). Fail before touching the system rather
-  # than half-installing a release whose installer ignores them.
-  unsupported_chef_ice_version!(pkg_version) if pkg_version
+  # dmg_package's idempotency is unversioned, so a direct 'latest' DMG needs its
+  # version read from PackageInfo for the Habitat-directory guard below.
+  if macos_direct_latest
+    ruby_block 'resolve chef-ice version from downloaded macOS package' do
+      block { resolved_pkg_version[:value] = macos_dmg_package_version(pkg_path) }
+    end
+  end
 
   # The fixed installers always run migrate-ice themselves. If THIS chef-client is
   # the omnibus install, migrate-ice must not be asked to delete /opt/chef: its
@@ -268,10 +286,12 @@ action :install do
 
   # True when the target version's Habitat package is already on disk. Nil
   # pkg_version (download_url with version 'latest') leaves idempotency to the
-  # native package resource below.
+  # native package resource below, except macOS where the version is read from
+  # the downloaded PackageInfo before the installer runs.
   hab_pkg = new_resource.habitat_package
   already_current = lambda do
-    pkg_version && hab_pkg_dirs(hab_pkg).any? { |d| hab_dir_version(d) == pkg_version }
+    resolved_pkg_version[:value] &&
+      hab_pkg_dirs(hab_pkg).any? { |d| hab_dir_version(d) == resolved_pkg_version[:value] }
   end
 
   installed_version = current_native_version(new_resource.product_name)
@@ -297,8 +317,7 @@ action :install do
       end
     end
 
-    # TARGETDIR pins the install root to C:\ (see WINDOWS_MSI_TARGETDIR).
-    msi_options = ["TARGETDIR=#{ChefClientUpdaterEnterprise::Helpers::WINDOWS_MSI_TARGETDIR}"]
+    msi_options = [windows_msi_target_option]
     msi_options << 'CHEF_PRESERVE_OMNIBUS=1' if preserve_omnibus
     msi_options << 'CHEF_SKIP_BINLINKING=1' unless new_resource.manage_binlinks
     # Old releases stay until `cleanup`; the installer must not remove them.
@@ -381,19 +400,15 @@ action :install do
     chef_env = "file[#{ChefClientUpdaterEnterprise::Helpers::CHEF_ENV_FILE}]"
 
     if platform?('mac_os_x')
-      unless pkg_version
-        raise Chef::Exceptions::ValidationFailed,
-              'chef_client_updater_enterprise_install: an explicit version is required with ' \
-              'download_url on macOS (the dmg volume is named after it).'
-      end
-
       # dmg_package's own idempotency checks a .app or an unversioned pkgutil receipt,
       # neither of which tells chef-ice releases apart, so the Habitat package
-      # directory is the guard.
-      dmg_package "#{new_resource.product_name}-#{pkg_version}" do
+      # directory is the guard. It attaches the image at /Volumes/<volumes_dir>
+      # itself (hdiutil -mountpoint), so the DMG's own volume label does not matter.
+      # The pkg is arm64-only and requires macOS 14 or newer.
+      dmg_package "#{new_resource.product_name}-#{pkg_version || 'download'}" do
         file pkg_path
         type 'pkg'
-        volumes_dir "Chef Infra Client #{pkg_version}"
+        volumes_dir lazy { "Chef Infra Client #{resolved_pkg_version[:value]}" }
         not_if { already_current.call }
         notifies :create, chef_env, :before
         notifies :delete, chef_env, :delayed
@@ -461,13 +476,14 @@ action :install do
   # Native installers can report success after migrate-ice failed (rpm only
   # warns on a failing %post). Fail the converge if the expected release is
   # not on disk with an IDENT. This proves the release was unpacked, not that
-  # every migration step succeeded. Skipped when the version is unknown
-  # (download_url with version 'latest').
-  if pkg_version
-    ruby_block "verify #{hab_pkg} #{pkg_version} release" do
+  # every migration step succeeded. On macOS, a direct 'latest' DMG supplies its
+  # version through PackageInfo before the installer runs.
+  if pkg_version || macos_direct_latest
+    ruby_block "verify #{hab_pkg} #{pkg_version || 'downloaded version'} release" do
       block do
-        raise "chef_client_updater_enterprise_install: #{new_resource.product_name} #{pkg_version} " \
-              "was installed but no #{hab_pkg} #{pkg_version} release with an IDENT file exists under " \
+        resolved_version = resolved_pkg_version[:value]
+        raise "chef_client_updater_enterprise_install: #{new_resource.product_name} #{resolved_version} " \
+              "was installed but no #{hab_pkg} #{resolved_version} release with an IDENT file exists under " \
               "#{hab_pkg_root(hab_pkg)}. The migration did not complete; see the migrate-ice log " \
               '(/var/log/chef-hab-migrate.log; on Windows %TEMP%\\chef-migration-logs\\chef-hab-migrate.log ' \
               'and C:\\ProgramData\\Chef\\Logs\\chef-infra-install.log).'
@@ -485,7 +501,7 @@ action :install do
   end unless windows?
 
   unless windows? || hab_binary
-    link '/bin/hab' do
+    link platform?('mac_os_x') ? "#{chef_client_binlink_dir}/hab" : '/bin/hab' do
       to lazy {
         pkg = hab_pkg_dirs('chef/hab').any? ? 'chef/hab' : 'core/hab'
         target_dir = hab_pkg_dirs(pkg).last
@@ -500,6 +516,7 @@ action :install do
 
   if new_resource.manage_binlinks
     chef_client_updater_enterprise_binlinks 'default' do
+      windows_target_dir new_resource.windows_target_dir if new_resource.windows_target_dir
       habitat_package new_resource.habitat_package
       action :create
     end

@@ -21,6 +21,7 @@ Introduced: v0.1.0
 | --- | --- | --- | --- |
 | `habitat_package` | String | `'chef/chef-infra-client'` | Habitat package identifier to clean up. Must be a bare `origin/name` ident. |
 | `version` | String | `'latest'` | Accepted via the shared property partial but not used by this resource. |
+| `windows_target_dir` | String | `FS_ROOT`, then `SystemDrive` | Windows drive root used for package lookup and uninstall; see [Windows installation drive](install.md#windows-installation-drive). |
 | `keep_versions` | Integer | `1` | Number of most recently installed Habitat versions to retain. Must be `1` or greater. |
 
 ## Examples

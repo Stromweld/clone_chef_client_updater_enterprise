@@ -3,11 +3,11 @@
 
 [back to resource list](../../README.md#resources)
 
-Manages Habitat binlinks for the Chef Infra Client package. Uses `hab pkg binlink` with an explicit
-`--dest` to create symlinks for package binaries — `/usr/bin` on Linux, `/usr/local/bin` on macOS,
-and `.bat` shims in `C:\hab\bin\` on Windows. (The `--dest` is always passed explicitly because
-Habitat's own default destination does not match these paths.) On Windows the resource also ensures
-`C:\hab\bin` is added to the system PATH.
+Manages Habitat binlinks for the Chef Infra Client package using Habitat's platform-default
+destinations: `/bin` on Linux, `/usr/local/bin` on macOS, and `.bat` shims in `C:\hab\bin\` on
+Windows. On Windows the resource also ensures the resolved `<root>\hab\bin` is added to the system
+PATH. `C:\` is the usual default, not a fixed requirement; see [Windows installation
+drive](install.md#windows-installation-drive).
 
 The underlying `execute` resource is idempotent on every platform. The installer's migrate-ice
 already creates the binlink as a side effect of every install (unless `manage_binlinks false`), so this resource's idempotency check
@@ -22,7 +22,7 @@ This resource does **not** trigger scheduler resource reconvergence. That is dri
 documentation](install.md#scheduler-resource-reconvergence)).
 
 On Linux/macOS the resource will also delete a stale *regular file* sitting at the binlink
-destination — typically an old omnibus `chef-client` binary at `/usr/bin/chef-client` — but only
+destination — typically an old omnibus `chef-client` binary at `/bin/chef-client` — but only
 when `force` is `true`. A correct, current symlink is never deleted; `hab pkg binlink --force`
 already replaces a symlink whose target changed.
 
@@ -39,6 +39,7 @@ Introduced: v0.1.0
 | --- | --- | --- | --- |
 | `habitat_package` | String | `'chef/chef-infra-client'` | Habitat package identifier to binlink. Must be a bare `origin/name` ident. |
 | `version` | String | `'latest'` | `'latest'` (accepted in any casing) uses the most recently installed version; specify an exact version to pin. |
+| `windows_target_dir` | String | `FS_ROOT`, then `SystemDrive` | Windows drive root; normally inherited from the install's persistent `FS_ROOT`. |
 | `force` | true, false | `true` | Delete a stale non-symlink file occupying the binlink destination before linking. Does not affect the `--force` flag passed to `hab pkg binlink`, which is always set. |
 
 ## Examples

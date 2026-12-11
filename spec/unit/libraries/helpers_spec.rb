@@ -2,6 +2,7 @@
 
 require 'spec_helper'
 require_relative '../../../libraries/helpers'
+require 'fileutils'
 
 # Minimal double exposing the platform-introspection DSL methods Helpers relies on
 # (windows?/platform?/platform_family?) without requiring a full Chef run context.
@@ -37,6 +38,66 @@ end
 describe ChefClientUpdaterEnterprise::Helpers do
   subject(:host) { HelpersTestHost.new }
 
+  describe 'Windows Habitat filesystem root' do
+    before do
+      host.fake_windows = true
+      allow(host).to receive(:windows_machine_fs_root).and_return(nil)
+      allow(ENV).to receive(:[]).and_call_original
+      allow(ENV).to receive(:[]).with('FS_ROOT').and_return(nil)
+      allow(ENV).to receive(:[]).with('SystemDrive').and_return('C:')
+    end
+
+    it 'uses the Windows system drive on a new install, not a hardcoded C drive' do
+      allow(ENV).to receive(:[]).with('SystemDrive').and_return('E:')
+      expect(host.windows_msi_target_option).to eq('TARGETDIR=E:\\')
+      expect(host.hab_pkg_root('chef/chef-infra-client')).to eq('E:/hab/pkgs/chef/chef-infra-client')
+    end
+
+    it 'uses an existing Machine FS_ROOT ahead of the current process environment' do
+      allow(host).to receive(:windows_machine_fs_root).and_return('D:\\')
+      allow(ENV).to receive(:[]).with('FS_ROOT').and_return('E:\\')
+      expect(host.windows_msi_target_option).to eq('TARGETDIR=D:\\')
+      expect(host.chef_client_binlink_path).to eq('D:\hab\bin\chef-client.bat')
+      expect(host.hab_env['FS_ROOT']).to eq('D:\\')
+    end
+
+    it 'uses the process FS_ROOT when no Machine FS_ROOT exists' do
+      allow(ENV).to receive(:[]).with('FS_ROOT').and_return('D:/')
+      expect(host.windows_fs_root).to eq('D:\\')
+    end
+
+    it 'allows a configured drive for a new install' do
+      allow(host).to receive(:new_resource).and_return(double(windows_target_dir: 'D:\\'))
+      expect(host.windows_msi_target_option).to eq('TARGETDIR=D:\\')
+      expect(host.chef_client_binlink_dir).to eq('D:\hab\bin')
+    end
+
+    it 'rejects moving an existing FS_ROOT to a different drive' do
+      allow(host).to receive(:new_resource).and_return(double(windows_target_dir: 'D:\\'))
+      allow(host).to receive(:windows_machine_fs_root).and_return('E:\\')
+      expect { host.windows_fs_root }.to raise_error(Chef::Exceptions::ValidationFailed, /existing FS_ROOT/)
+    end
+
+    it 'does not relocate an existing system-drive Habitat store without FS_ROOT' do
+      allow(host).to receive(:new_resource).and_return(double(windows_target_dir: 'D:\\'))
+      allow(::File).to receive(:directory?).with('C:/hab/pkgs').and_return(true)
+      expect { host.windows_fs_root }.to raise_error(Chef::Exceptions::ValidationFailed, /relocating Habitat/)
+    end
+
+    it 'quotes an existing FS_ROOT containing spaces and escapes the trailing backslash' do
+      allow(host).to receive(:windows_machine_fs_root).and_return('D:\Chef Data')
+      expect(host.windows_msi_target_option).to eq('TARGETDIR="D:\Chef Data\\\\"')
+      expect(host.hab_pkg_root('chef/chef-infra-client')).to eq('D:/Chef Data/hab/pkgs/chef/chef-infra-client')
+    end
+
+    it 'rejects unsafe or relative FS_ROOT values' do
+      ['D:\\..\\elsewhere', 'D:\\root" & bad', 'relative'].each do |root|
+        allow(host).to receive(:windows_machine_fs_root).and_return(root)
+        expect { host.windows_fs_root }.to raise_error(Chef::Exceptions::ValidationFailed, /absolute Windows/)
+      end
+    end
+  end
+
   # omnitruck-service derives the package format from `p` via a fixed lookup table
   # and rejects any name missing from it with HTTP 400 "Unable to derive package
   # manager for platform '<name>'". Every expectation below was verified live
@@ -48,6 +109,45 @@ describe ChefClientUpdaterEnterprise::Helpers do
       host.fake_node = { 'platform' => platform, 'platform_version' => platform_version }
       host.fake_platform = platform
       host.fake_platform_family = platform_family
+    end
+
+    describe '#macos_dmg_package_version' do
+      def stub_package_commands(package_info)
+        commands = []
+        allow(Mixlib::ShellOut).to receive(:new) do |*args, **_options|
+          commands << args
+          if args[1] == 'attach'
+            mountpoint = args[args.index('-mountpoint') + 1]
+            FileUtils.mkdir_p(mountpoint)
+            FileUtils.touch(File.join(mountpoint, 'chef-ice.pkg'))
+          elsif args[1] == '--expand'
+            expanded = args[3]
+            package_dir = File.join(expanded, 'chef-ice-core.pkg')
+            FileUtils.mkdir_p(package_dir)
+            File.write(File.join(package_dir, 'PackageInfo'), package_info)
+          end
+          double(run_command: nil, error!: nil)
+        end
+        commands
+      end
+
+      it 'reads the chef-ice version from expanded DMG package metadata and detaches the image' do
+        commands = stub_package_commands(
+          '<pkg-info identifier="io.chef.chef-ice.core" version="19.4.61"/>'
+        )
+
+        expect(host.macos_dmg_package_version('/tmp/chef-ice.dmg')).to eq('19.4.61')
+        expect(commands.map { |command| command[1] }).to eq(%w(attach --expand detach))
+      end
+
+      it 'rejects a DMG without chef-ice package metadata' do
+        commands = stub_package_commands('<pkg-info identifier="io.chef.other" version="19.4.61"/>')
+
+        expect do
+          host.macos_dmg_package_version('/tmp/other.dmg')
+        end.to raise_error(Chef::Exceptions::ValidationFailed, /unique chef-ice version/)
+        expect(commands.map { |command| command[1] }).to eq(%w(attach --expand detach))
+      end
     end
 
     # These are the names the API rejects outright. almalinux and oracle are not
@@ -68,7 +168,7 @@ describe ChefClientUpdaterEnterprise::Helpers do
 
     # Verified to return HTTP 200 when sent verbatim, so remapping them would only
     # add cases that could drift out of sync with the API.
-    %w(el redhat centos rocky fedora amazon suse sles opensuseleap debian ubuntu linuxmint windows).each do |ohai_name|
+    %w(el redhat centos rocky fedora amazon suse sles opensuseleap debian ubuntu linuxmint windows mac_os_x).each do |ohai_name|
       it "passes #{ohai_name} through unchanged" do
         set_platform(host, platform: ohai_name, platform_version: '9.4')
         expect(host.download_api_platform_info.first).to eq(ohai_name)
@@ -101,6 +201,56 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
   end
 
+  describe '#download_api_architecture' do
+    # Verified live: p=mac_os_x&m=arm64 returns "Product information not found",
+    # m=aarch64 returns the arm64 DMG.
+    it 'sends Apple Silicon arm64 as aarch64' do
+      host.fake_node = { 'kernel' => { 'machine' => 'arm64' } }
+      expect(host.download_api_architecture).to eq('aarch64')
+    end
+
+    it 'normalizes the Windows ARM64 WMI SystemType passed through by older Ohai releases' do
+      host.fake_node = { 'kernel' => { 'machine' => 'ARM64-based PC' } }
+      expect(host.download_api_architecture).to eq('aarch64')
+    end
+
+    it 'sends the Windows AMD64 alias as x86_64' do
+      host.fake_node = { 'kernel' => { 'machine' => 'AMD64' } }
+      expect(host.download_api_architecture).to eq('x86_64')
+    end
+
+    it 'passes canonical architecture names through unchanged' do
+      %w(x86_64 aarch64).each do |machine|
+        host.fake_node = { 'kernel' => { 'machine' => machine } }
+        expect(host.download_api_architecture).to eq(machine)
+      end
+    end
+  end
+
+  describe '#legacy_omnibus_symlinks' do
+    around do |example|
+      Dir.mktmpdir do |tmp|
+        @bin = File.join(tmp, 'bin')
+        @omnibus = File.join(tmp, 'opt', 'chef')
+        FileUtils.mkdir_p([@bin, File.join(@omnibus, 'bin')])
+        example.run
+      end
+    end
+
+    it 'returns only symlinks that point into the omnibus directory' do
+      File.symlink("#{@omnibus}/bin/knife", File.join(@bin, 'knife'))
+      File.symlink('/opt/hab/pkgs/chef/chef-infra-client/19.4.46.1/1/bin/chef-client', File.join(@bin, 'chef-client'))
+      File.symlink("#{@omnibus}-workstation/bin/chef", File.join(@bin, 'chef'))
+      File.write(File.join(@bin, 'ohai'), '')
+
+      expect(host.legacy_omnibus_symlinks(@bin, @omnibus)).to eq([File.join(@bin, 'knife')])
+    end
+
+    it 'returns an empty list when the directory does not exist' do
+      expect(host.legacy_omnibus_symlinks(File.join(@bin, 'missing'), @omnibus)).to eq([])
+    end
+  end
+
   describe '#hab_pkg_root' do
     it 'returns the Windows path when windows?' do
       host.fake_windows = true
@@ -130,9 +280,9 @@ describe ChefClientUpdaterEnterprise::Helpers do
       expect(host.chef_client_binlink_path).to eq('/usr/local/bin/chef-client')
     end
 
-    it 'uses /usr/bin on Linux' do
-      expect(host.chef_client_binlink_dir).to eq('/usr/bin')
-      expect(host.chef_client_binlink_path).to eq('/usr/bin/chef-client')
+    it 'uses Habitat\'s default /bin destination on Linux' do
+      expect(host.chef_client_binlink_dir).to eq('/bin')
+      expect(host.chef_client_binlink_path).to eq('/bin/chef-client')
     end
   end
 
@@ -239,7 +389,7 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
 
     it 'never short-circuits to the binlink on Linux, even when it exists' do
-      allow(::File).to receive(:exist?).with('/usr/bin/chef-client').and_return(true)
+      allow(::File).to receive(:exist?).with('/bin/chef-client').and_return(true)
       allow(host).to receive(:hab_pkg_dirs).with('chef/chef-infra-client').and_return(
         ['/hab/pkgs/chef/chef-infra-client/19.3.15/20260601120000']
       )
@@ -680,28 +830,6 @@ describe ChefClientUpdaterEnterprise::Helpers do
     it 'passes the text through when no key is set' do
       expect(host.scrub_license_key('no key here', nil)).to eq('no key here')
       expect(host.scrub_license_key('no key here', '')).to eq('no key here')
-    end
-  end
-
-  describe '#unsupported_chef_ice_version!' do
-    %w(19.3.15 19.4.46 19.4.46.0).each do |v|
-      it "rejects #{v} as unsupported" do
-        expect { host.unsupported_chef_ice_version!(v) }
-          .to raise_error(Chef::Exceptions::ValidationFailed, /chef-ice #{Regexp.escape(v)} is not supported/)
-      end
-    end
-
-    %w(19.4.46.1 19.4.50 19.4.51 19.4.61 20.0.0).each do |v|
-      it "accepts #{v}" do
-        expect { host.unsupported_chef_ice_version!(v) }.not_to raise_error
-      end
-    end
-
-    # ValidationFailed is an ArgumentError; the rescue must wrap only the parse,
-    # or the "not supported" error above turns into this one.
-    it 'reports an unparseable version as invalid, not unsupported' do
-      expect { host.unsupported_chef_ice_version!('not a version') }
-        .to raise_error(Chef::Exceptions::ValidationFailed, /is not a valid chef-ice version/)
     end
   end
 

@@ -15,6 +15,18 @@ This file is used to list changes made in each version of the chef_client_update
   DEB (`dpkg -i`), macOS and Windows (`msiexec /i … REINSTALL=ALL REINSTALLMODE=vamus` from the
   downloaded MSI, copied first to the file name Windows Installer recorded at install time)
 - remove_omnibus: empty `/opt/chef` instead of deleting it when it is a mount point
+- macOS (Apple Silicon, macOS 14+) support: Download API architecture `arm64` is sent as `aarch64`,
+  `hab` is also found at `/opt/hab/bin/hab`, and `remove_omnibus` deletes the omnibus symlinks left
+  in `/usr/local/bin`
+- CI: enabled the `macos-latest` integration job (`kitchen.proxy.yml` platform `macos-latest`) and
+  made the InSpec profiles and `remove-omnibus` hook macOS-aware
+- install: normalize Linux and Windows architecture names for native `x86_64` and `aarch64`
+  downloads; Windows ARM64 still requires a published native MSI
+- install: resolve `version 'latest'` from macOS `download_url` package metadata, so idempotency
+  and installed-release checks still apply
+- install: removed the minimum chef-ice version check; releases older than 19.4.46.1 are documented
+  as unsupported instead
+- CI: use stable on every platform and run Dokken on native Linux ARM64 as well as x86_64
 
 ## 0.3.0 (2026-08-17)
 

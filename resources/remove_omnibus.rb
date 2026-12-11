@@ -141,4 +141,14 @@ action :remove do
       only_if { ::Dir.exist?(omnibus_dir) }
     end
   end
+
+  # Matches Chef's documented macOS uninstall: remove the omnibus symlinks in
+  # /usr/local/bin. Links already repointed at chef-ice are left alone.
+  if platform?('mac_os_x')
+    legacy_omnibus_symlinks(chef_client_binlink_dir, omnibus_dir).each do |path|
+      link path do
+        action :delete
+      end
+    end
+  end
 end

@@ -50,17 +50,6 @@ action_class do
     hab_ident_for_dir(new_resource.habitat_package, target_dir)
   end
 
-  # Directory `hab pkg binlink` is told (via --dest) to create the symlink/shim in.
-  # This MUST be passed explicitly to the `hab pkg binlink` command below: Habitat's
-  # own default binlink destination is platform-specific and does not match this
-  # cookbook's documented binlink locations (notably `/bin` on Linux, not `/usr/bin`).
-  # Relying on hab's default would silently binlink to the wrong directory.
-  #
-  # link_dir/link_dest were previously trivial one-line wrappers around
-  # chef_client_binlink_dir/chef_client_binlink_path with no behavior of their own;
-  # call the Helpers methods directly instead (mixed in above via `include
-  # ChefClientUpdaterEnterprise::Helpers`).
-
   # True when `dest` is already a symlink pointing into the resolved package's
   # install directory. Used to make the binlink `execute` resource idempotent —
   # `hab pkg binlink --force` itself only replaces a symlink when its target
@@ -92,7 +81,7 @@ action :create do
     dest = chef_client_binlink_path
 
     # Only remove a pre-existing stale destination when it is a *non-symlink* file
-    # (e.g. an old omnibus binary at /usr/bin/chef-client). `hab pkg binlink --force`
+    # (e.g. an old omnibus binary at /bin/chef-client). `hab pkg binlink --force`
     # already replaces a symlink whose target has changed on its own.
     file dest do
       action :delete
@@ -112,7 +101,7 @@ action :create do
         raise Chef::Exceptions::ValidationFailed,
               'chef_client_updater_enterprise_binlinks: No installed Habitat package found.' unless ident
 
-        "#{hab_binary} pkg binlink --force --dest #{chef_client_binlink_dir} #{ident} chef-client"
+        "#{hab_binary} pkg binlink --force #{ident} chef-client"
       }
       environment hab_env
       not_if { hab_pkg_dirs(new_resource.habitat_package).empty? }
@@ -121,7 +110,8 @@ action :create do
   end
 
   if windows?
-    directory 'C:\hab\bin' do
+    dest_dir = chef_client_binlink_dir
+    directory dest_dir do
       action :create
     end
 
@@ -130,14 +120,14 @@ action :create do
         ident = resolved_ident
         raise Chef::Exceptions::ValidationFailed,
               'chef_client_updater_enterprise_binlinks: No installed Habitat package found.' unless ident
-        "#{hab_binary} pkg binlink --force #{ident} chef-client.bat"
+        "\"#{hab_binary}\" pkg binlink --force #{ident} chef-client.bat"
       }
       environment hab_env
       not_if { hab_pkg_dirs(new_resource.habitat_package).empty? }
       not_if { binlink_current_windows?(chef_client_binlink_path, resolved_ident) }
     end
 
-    windows_path 'C:\hab\bin' do
+    windows_path dest_dir do
       action :add
       not_if do
         current_path = begin
@@ -151,7 +141,7 @@ action :create do
                        rescue StandardError, LoadError
                          ENV['PATH'].to_s
         end
-        current_path.split(::File::PATH_SEPARATOR).any? { |p| p.casecmp('C:\hab\bin').zero? }
+        current_path.split(';').any? { |p| p.casecmp(dest_dir).zero? }
       end
     end
   end
