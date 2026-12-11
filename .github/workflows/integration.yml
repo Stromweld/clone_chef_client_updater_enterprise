@@ -113,6 +113,7 @@ jobs:
         suite:
           - default
           - preserve-omnibus
+          - multi-version
           - scheduler-fix
           - scheduler-reconvergence
           - remove-omnibus
