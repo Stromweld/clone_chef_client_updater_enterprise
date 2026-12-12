@@ -469,7 +469,7 @@ only, no dependents, dependent without `IDENT`).
 platform-default destinations: `/bin` on Linux, `/usr/local/bin` on macOS, and `.bat` shims in
 `C:\hab\bin` on Windows (added to system PATH via `windows_path`).
 
-`:remove` is a no-op that logs a warning — Habitat has no bulk unbinlink command.
+`:remove` deletes `chef_client_binlink_path` (the `chef-client` link or `.bat` shim) with a `file` resource. Habitat has no bulk unbinlink command, so other package binlinks are left alone.
 
 `install`'s `manage_binlinks` controls both halves: when false the installer is told
 `CHEF_SKIP_BINLINKING` (`--skip-binlinking` for migrate-ice) and `binlinks` is not declared; when

@@ -44,9 +44,9 @@ module ChefClientUpdaterEnterprise
       'opensuse' => 'sles',
     }.freeze
 
-    # only ones this cookbook knows how to install. Used both to derive the local
-    # staging filename from a download URL and to decide whether a URL is a direct
-    # artifact link (as opposed to the API's `/download` handler URL).
+    # Package file extensions this cookbook knows how to install. Used to derive the
+    # local staging filename from a download URL; a URL whose path ends in none of
+    # these (e.g. the API's `/download` handler URL) is rejected by install.
     PACKAGE_EXTENSIONS = %w(rpm deb msi dmg pkg).freeze
 
     # Transient failures worth retrying when talking to the Download API.
@@ -441,23 +441,16 @@ module ChefClientUpdaterEnterprise
     # Queries Chef's Commercial Download API `metadata` endpoint and returns a
     # { 'url' =>, 'sha256' =>, 'version' => } Hash for the requested artifact.
     #
-    # This replaces the mixlib-install gem. The gem was only ever used for these
-    # three values, and installing it required vendoring a binary .gem into the
-    # cookbook plus a compile-time `chef_gem` — the latter being what made every
-    # Test Kitchen suite non-idempotent on its first run under a freshly installed
-    # chef-ice (see AGENTS.md "Package Metadata Comes From the Commercial Download
-    # API, Not mixlib-install").
+    # This replaces the mixlib-install gem, which was only used for these three
+    # values (see AGENTS.md "Dependencies").
     #
     # `direct: true` makes the API return the `/files/...` URL, whose path ends in
     # the real .rpm/.deb/.msi filename, instead of the `/download` handler URL.
-    # That matters beyond cosmetics: resources/install.rb only enforces the
-    # advertised sha256 on `remote_file` for URLs with a package extension, so the
-    # handler URL silently downloaded without checksum verification.
+    # install derives the package type from that path (package_extension_from_url)
+    # and fails on a URL it cannot derive one from, so this is required.
     #
-    # `platform_version` is passed through as the API's `pv`, but the API resolves
-    # the closest compatible artifact server-side (chef-ice publishes one artifact
-    # per architecture/package format, so `pv` is effectively ignored for it) —
-    # there is no client-side compatibility-mode fallback to reimplement.
+    # `platform_version` is sent as the API's `pv`, which the API discards (see
+    # #download_api_platform_info).
     def commercial_artifact_metadata(product:, version:, channel:, license_key:,
                                      platform:, platform_version:, architecture:)
       query = {
@@ -555,8 +548,6 @@ module ChefClientUpdaterEnterprise
       nil
     end
 
-    # Returns the currently installed native package version, or nil if not installed.
-    # Uses platform-appropriate package query tools.
     # True when the native package manager records exactly `version` of
     # pkg_name (rpm's VERSION field; release is not compared).
     def native_version_installed?(pkg_name, version)
@@ -590,6 +581,8 @@ module ChefClientUpdaterEnterprise
       name.match?(%r{\A[^\\/:*?"<>|]+\.msi\z}i) ? name : nil
     end
 
+    # Returns the currently installed native package version, or nil if not installed.
+    # Uses platform-appropriate package query tools.
     def current_native_version(pkg_name)
       if platform_family?('debian')
         cmd = Mixlib::ShellOut.new("dpkg-query -W -f='${Version}' #{pkg_name}", timeout: 15)

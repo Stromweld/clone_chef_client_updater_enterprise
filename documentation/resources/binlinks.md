@@ -31,7 +31,7 @@ Introduced: v0.1.0
 ## Actions
 
 - `:create` — Create Habitat binlinks for the package (default)
-- `:remove` — **Not yet implemented.** Logs a warning that `hab` does not support bulk unbinlink. Manual removal of symlinks is required.
+- `:remove` — Deletes the `chef-client` binlink (the symlink on Linux/macOS, the `.bat` shim on Windows). Habitat has no bulk unbinlink command, so other package binlinks are left in place.
 
 ## Properties
 

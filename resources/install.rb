@@ -19,8 +19,6 @@
 
 unified_mode true
 
-require 'fileutils'
-
 resource_name :chef_client_updater_enterprise_install
 provides :chef_client_updater_enterprise_install
 
@@ -233,28 +231,10 @@ action :install do
     resolved_pkg_version[:value]
   end
 
-  # Downloads routinely fail for a few minutes after a new release appears: the
-  # Commercial Download API advertises the version as soon as it is published, but
-  # the artifact still has to propagate to the caller's nearest CDN edge. Until it
-  # does, that edge answers with a 403/404 (or, worse, a short error-page body with
-  # a 200). This is most pronounced for the Windows MSI.
-  #
-  # Two properties handle that, and they are load-bearing together:
-  #
-  #   retries/retry_delay — re-run the whole download on ANY failure, including the
-  #     CDN's 403/404 and the verify failure below.
-  #   verify — remote_file's own `checksum` property does NOT verify the download.
-  #     It only compares an ALREADY-PRESENT local file to decide whether to skip
-  #     fetching (Chef::Provider::RemoteFile::Content#current_resource_matches_target_checksum?).
-  #     The verify block is what actually enforces the API-advertised sha256 against
-  #     the freshly-staged tempfile, so a truncated transfer or a CDN error page is
-  #     rejected instead of being handed to rpm/dpkg/msiexec as a "package".
-  #
-  # Retrying is safe: verification happens before the tempfile is moved into place,
-  # so a rejected body never becomes the cached artifact, and
-  # CacheControlData.load_and_validate discards its saved etag/mtime whenever they
-  # don't match the local file — the retry re-downloads in full rather than being
-  # answered with a 304.
+  # `retries` re-runs the download when a new release has not reached the caller's CDN
+  # edge yet, and `verify` enforces the advertised sha256 on the staged tempfile
+  # (`checksum` alone does not verify a download). Both are required; see AGENTS.md
+  # "CDN Propagation".
   expected_checksum = file_checksum
 
   remote_file pkg_path do
