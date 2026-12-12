@@ -602,8 +602,8 @@ entries that are already present.
 - **`windows_path :add` never propagates its inner `env` sub-resource's "no change" status** — the
   outer resource counts as updated even when the nested `env "path"` is up to date.
   `binlinks.rb`'s `windows_path 'C:\hab\bin'` works around this with an explicit `not_if` reading
-  the live Machine PATH (via `Win32::Registry`, falling back to `ENV['PATH']`), matched
-  case-insensitively.
+  the live Machine PATH (`Helpers#windows_machine_env('path')`, falling back to `ENV['PATH']`), matched
+  case-insensitively. `windows_machine_env` is the one registry reader, shared with `windows_machine_fs_root`.
 
 **General pattern**: treat any Chef-core resource with internally-nested sub-resources as suspect on
 converge-twice checks, and guard it independently with `not_if`/`only_if`.

@@ -427,6 +427,52 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
   end
 
+  describe '#windows_machine_env' do
+    let(:load_dir) { Dir.mktmpdir('win32-stub') }
+
+    # A stand-in win32/registry so `require` succeeds off Windows; HKEY_LOCAL_MACHINE
+    # is a double whose key yields `values`, or raises `error`.
+    def stub_registry(values = {}, error: nil)
+      FileUtils.mkdir_p(File.join(load_dir, 'win32'))
+      File.write(File.join(load_dir, 'win32', 'registry.rb'), "# stub\n")
+      $LOAD_PATH.unshift(load_dir)
+      key = double('environment key')
+      allow(key).to receive(:open) do |path, &blk|
+        expect(path).to eq('SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+        raise error if error
+
+        blk.call(values)
+      end
+      stub_const('Win32::Registry::HKEY_LOCAL_MACHINE', key)
+    end
+
+    after do
+      $LOAD_PATH.delete(load_dir)
+      $LOADED_FEATURES.reject! { |f| f.start_with?(load_dir) }
+      FileUtils.remove_entry(load_dir)
+    end
+
+    it 'returns the Machine value from the registry' do
+      stub_registry({ 'FS_ROOT' => 'D:\\', 'path' => 'C:\\Windows' })
+      expect(host.windows_machine_env('FS_ROOT')).to eq('D:\\')
+      expect(host.windows_machine_env('path')).to eq('C:\\Windows')
+    end
+
+    it 'returns nil when the registry read raises, such as a missing value' do
+      stub_registry(error: Errno::ENOENT)
+      expect(host.windows_machine_env('FS_ROOT')).to be_nil
+    end
+
+    it 'returns nil, not a LoadError, when win32/registry cannot be loaded' do
+      expect { expect(host.windows_machine_env('FS_ROOT')).to be_nil }.to_not raise_error
+    end
+
+    it 'backs windows_machine_fs_root' do
+      stub_registry({ 'FS_ROOT' => 'E:\\' })
+      expect(host.windows_machine_fs_root).to eq('E:\\')
+    end
+  end
+
   describe '#windows_binlink_targets?' do
     let(:tmp) { Dir.mktmpdir('shim-spec') }
     let(:shim) { File.join(tmp, 'chef-client.bat') }

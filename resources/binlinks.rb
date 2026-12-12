@@ -124,17 +124,9 @@ action :create do
     windows_path dest_dir do
       action :add
       not_if do
-        current_path = begin
-          # LoadError is a ScriptError, not a StandardError, so it must be named
-          # explicitly — a bare `rescue StandardError` would let a missing
-          # win32/registry abort the converge instead of falling back to ENV.
-          require 'win32/registry' if windows?
-          ::Win32::Registry::HKEY_LOCAL_MACHINE.open(
-            'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-          ) { |reg| reg['path'] }
-                       rescue StandardError, LoadError
-                         ENV['PATH'].to_s
-        end
+        # `windows_path :add` never reports its nested env as up to date, so read the
+        # live Machine PATH ourselves, falling back to this process's PATH.
+        current_path = windows_machine_env('path') || ENV['PATH'].to_s
         current_path.split(';').any? { |p| p.casecmp(dest_dir).zero? }
       end
     end

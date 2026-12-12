@@ -163,13 +163,21 @@ module ChefClientUpdaterEnterprise
       env
     end
 
-    def windows_machine_fs_root
+    # Reads a Machine-scoped environment variable straight from the registry, or nil
+    # when it is not set or the registry is unavailable. LoadError is a ScriptError,
+    # not a StandardError, so it is named explicitly: a missing win32/registry must
+    # not abort the converge. Callers decide their own fallback (e.g. ENV).
+    def windows_machine_env(name)
       require 'win32/registry'
       ::Win32::Registry::HKEY_LOCAL_MACHINE.open(
         'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-      ) { |reg| reg['FS_ROOT'] }
+      ) { |reg| reg[name] }
     rescue LoadError, StandardError
       nil
+    end
+
+    def windows_machine_fs_root
+      windows_machine_env('FS_ROOT')
     end
 
     # Habitat uses FS_ROOT, then SystemDrive; hab.exe's location is not its store.
