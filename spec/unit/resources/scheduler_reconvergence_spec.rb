@@ -5,7 +5,7 @@ require 'spec_helper'
 # Unit coverage for chef_client_updater_enterprise_scheduler_reconvergence in isolation
 # (extracted from resources/install.rb; see AGENTS.md "Scheduler Reconvergence").
 # Follows the same low-level stubbing pattern as install_spec.rb: fake the filesystem
-# primitives current_installed_version/chef_client_hab_binary_path read, not the helper
+# primitives hab_pkg_dirs/chef_client_hab_binary_path read, not the helper
 # methods themselves.
 describe 'chef_client_updater_enterprise_scheduler_reconvergence' do
   let(:hab_pkg) { 'chef/chef-infra-client' }

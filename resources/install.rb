@@ -161,14 +161,15 @@ action :install do
     end
   end
 
-  # return early if the requested version is already installed
+  # Return early only when the NEWEST complete release (one with a regular IDENT, which
+  # is all hab_pkg_dirs lists) is the pinned version. Comparing against the newest, not
+  # any release, keeps a rollback pin from skipping the binlink and scheduler repoint
+  # while a newer release exists. A registered version whose release has no IDENT (an
+  # incomplete migration) is not complete, so it reaches the install path and its
+  # verification.
   unless new_resource.version == 'latest'
-    installed = current_installed_version(new_resource.product_name, new_resource.habitat_package)
-    # The version lookup can report a release whose directory has no IDENT (an
-    # incomplete migration). Skip only when a complete release of that version
-    # exists, so an incomplete one reaches the install path and its verification.
-    complete = hab_pkg_dirs(new_resource.habitat_package).any? { |d| hab_dir_version(d) == new_resource.version }
-    if installed == new_resource.version && complete
+    newest = hab_pkg_dirs(new_resource.habitat_package).last
+    if newest && hab_dir_version(newest) == new_resource.version
       Chef::Log.debug("chef_client_updater_enterprise_install: #{new_resource.product_name} #{new_resource.version} already installed, skipping.")
       # A failed earlier run may have left the installer settings file behind.
       file "remove stale #{ChefClientUpdaterEnterprise::Helpers::CHEF_ENV_FILE}" do

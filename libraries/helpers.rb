@@ -366,29 +366,6 @@ module ChefClientUpdaterEnterprise
       "#{pkg}/#{parts.first}/#{parts[1]}"
     end
 
-    # Returns the most recently installed Habitat ident for the given package,
-    # or nil if no version is installed.
-    def current_hab_ident(pkg)
-      return unless (hab = hab_binary)
-
-      cmd = Mixlib::ShellOut.new([hab, 'pkg', 'list', pkg], environment: hab_env)
-      cmd.run_command
-      return unless cmd.exitstatus.zero?
-
-      lines = cmd.stdout.strip.split("\n").reject(&:empty?)
-      lines.last
-    end
-
-    # Extracts the version component from a hab ident string (origin/name/version/release).
-    # Returns nil if the ident is blank or malformed.
-    def current_hab_version(pkg)
-      ident = current_hab_ident(pkg)
-      return if ident.nil?
-
-      parts = ident.split('/')
-      parts[2]
-    end
-
     # Maps Ohai's platform/platform_version to the values sent as the Commercial
     # Download API's `p` and `pv` parameters.
     #
@@ -582,7 +559,8 @@ module ChefClientUpdaterEnterprise
     end
 
     # Returns the currently installed native package version, or nil if not installed.
-    # Uses platform-appropriate package query tools.
+    # Uses dpkg/rpm on Linux and the Programs and Features registry on Windows. macOS
+    # has no caller (its guard is the Habitat package directory), so it is not queried.
     def current_native_version(pkg_name)
       if platform_family?('debian')
         cmd = Mixlib::ShellOut.new("dpkg-query -W -f='${Version}' #{pkg_name}", timeout: 15)
@@ -598,16 +576,6 @@ module ChefClientUpdaterEnterprise
 
         ver = cmd.stdout.strip
         (ver.empty? || ver.include?('not installed')) ? nil : ver
-      elsif platform?('mac_os_x')
-        macos_pkg_receipts(pkg_name).each do |receipt|
-          cmd = Mixlib::ShellOut.new('pkgutil', '--pkg-info', receipt, timeout: 15)
-          cmd.run_command
-          next unless cmd.exitstatus.zero?
-
-          line = cmd.stdout.lines.find { |l| l.start_with?('version:') }
-          return line.split(':', 2).last.strip if line
-        end
-        nil
       elsif windows?
         # chef-ice's MSI registers DisplayName as "Chef Infra (air-gapped) - chef-ice",
         # not the bare product name — match on substring rather than exact equality.
@@ -628,23 +596,6 @@ module ChefClientUpdaterEnterprise
         ver = cmd.stdout.strip
         ver.empty? ? nil : ver
       end
-    end
-
-    # Returns the installed version, preferring Habitat over native packages.
-    # Falls back to filesystem glob, then native package query if hab version is not found.
-    def current_installed_version(pkg_name, hab_pkg)
-      ver = current_hab_version(hab_pkg)
-      return ver unless ver.nil?
-
-      dirs = hab_pkg_dirs(hab_pkg)
-      unless dirs.empty?
-        newest = dirs.last
-        # Path structure: .../VERSION/RELEASE — version is the second-to-last component
-        fs_ver = hab_dir_version(newest)
-        return fs_ver unless fs_ver.nil? || fs_ver.empty?
-      end
-
-      current_native_version(pkg_name)
     end
 
     # Derives the root of the currently running Chef installation.

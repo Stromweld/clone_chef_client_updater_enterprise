@@ -19,7 +19,7 @@ require 'spec_helper'
 # precise gating; see AGENTS.md for the full writeup.
 #
 # Stubbing follows the same low-level pattern as spec/unit/resources/cleanup_spec.rb
-# (fake the filesystem primitives current_installed_version/chef_client_hab_binary_path
+# (fake the filesystem primitives hab_pkg_dirs/chef_client_hab_binary_path
 # themselves read, not those helper methods) — the helper methods are mixed
 # directly into the resource's generated provider subclass via
 # `include ChefClientUpdaterEnterprise::Helpers`, which sits ABOVE Chef::Provider
@@ -34,11 +34,9 @@ describe 'chef_client_updater_enterprise_install' do
   let(:resolved_binary_path) { "#{release_dir}/bin/chef-client" }
 
   # Simulates chef-ice already installed at exactly `pinned_version`:
-  #   - hab_binary => nil (no `hab` on $PATH), so current_hab_ident/current_hab_version
-  #     both short-circuit to nil, forcing current_installed_version to fall back to
-  #     its filesystem-glob path.
+  #   - hab_binary => nil (no `hab` on $PATH).
   #   - hab_pkg_dirs(hab_pkg) resolves to a single release dir at pinned_version, which
-  #     both current_installed_version's fallback and chef_client_hab_binary_path read.
+  #     both the early return and chef_client_hab_binary_path read.
   def stub_installed_pinned_version
     allow(::File).to receive(:executable?).and_return(false)
     allow(::File).to receive(:directory?).and_call_original
@@ -53,10 +51,10 @@ describe 'chef_client_updater_enterprise_install' do
 
   # Inverse of stub_installed_pinned_version: simulates chef-ice NOT installed, so
   # action :install never takes its "already at the pinned version" early return.
-  # Without this, current_installed_version reads the REAL host: `hab pkg list
-  # chef/chef-infra-client` on a machine that happens to have pinned_version
-  # installed (the CI runner does) short-circuits the action before any resource is
-  # declared, and every expectation about the download resource fails on nil.
+  # Without this, hab_pkg_dirs reads the REAL host: a machine that happens to have
+  # pinned_version installed (the CI runner does) short-circuits the action before
+  # any resource is declared, and every expectation about the download resource
+  # fails on nil.
   def stub_not_installed
     allow(::File).to receive(:executable?).and_return(false)
     allow(::File).to receive(:directory?).and_call_original
@@ -111,39 +109,6 @@ describe 'chef_client_updater_enterprise_install' do
     it 'never declares the scheduler_reconvergence resource on the early-return path' do
       resource = chef_run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default')
       expect(resource).to be_nil
-    end
-  end
-
-  # The version lookup (native package database or `hab pkg path`) can report
-  # the pinned version while its release directory has no IDENT, e.g. after a
-  # failed migration. That must not take the early return: the install path and
-  # its IDENT verification have to run.
-  context 'the pinned version is reported installed but its release has no IDENT' do
-    let(:chef_run) do
-      allow(::File).to receive(:executable?).and_return(false)
-      allow(::File).to receive(:directory?).and_call_original
-      allow(::File).to receive(:directory?).with(root).and_return(true)
-      allow(::File).to receive(:directory?).with(release_dir).and_return(true)
-      allow(::Dir).to receive(:glob).and_call_original
-      allow(::Dir).to receive(:glob).with("#{root}/*/*").and_return([release_dir])
-      allow(::File).to receive(:file?).and_call_original
-      allow(::File).to receive(:file?).with("#{release_dir}/IDENT").and_return(false)
-      native = instance_double(Mixlib::ShellOut, run_command: nil, exitstatus: 0, stdout: pinned_version)
-      allow(Mixlib::ShellOut).to receive(:new).and_call_original
-      allow(Mixlib::ShellOut).to receive(:new).with(/chef-ice/, anything).and_return(native)
-      pinned = pinned_version
-
-      converge_resource do
-        chef_client_updater_enterprise_install 'chef-ice' do
-          version pinned
-          download_url "https://example.com/chef-ice-#{pinned}-1.x86_64.rpm"
-        end
-      end
-    end
-
-    it 'does not take the early return and declares the release verification' do
-      expect(chef_run.find_resource(:ruby_block, "verify #{hab_pkg} #{pinned_version} release")).to_not be_nil
-      expect(chef_run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default')).to_not be_nil
     end
   end
 
@@ -544,8 +509,6 @@ describe 'chef_client_updater_enterprise_install' do
 
       def stub_hab_dirs(dirs)
         allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:hab_pkg_dirs).and_return(dirs)
-        # Keep the pinned-version early return out of the way; it is covered above.
-        allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:current_installed_version).and_return(nil)
       end
 
       it 'never queries the native package version at compile time' do
@@ -554,17 +517,18 @@ describe 'chef_client_updater_enterprise_install' do
       end
 
       it 'skips dmg_package when the pinned release is already present with an IDENT' do
-        stub_hab_dirs([release])
+        # The release appears after compile; at compile time the early return would
+        # otherwise skip declaring the package at all.
+        stub_hab_dirs([])
         pkg = mac_install(dmg_url, version: '19.4.61').find_resource(:dmg_package, 'chef-ice-19.4.61')
+        stub_hab_dirs([release])
         expect(pkg.should_skip?(:install)).to be_truthy
       end
 
-      it 'reinstalls when the receipt is registered but the release has no IDENT' do
+      it 'reinstalls when the release has no IDENT' do
         # hab_pkg_dirs only yields releases with a regular IDENT, so an incomplete
-        # release is absent from it even though pkgutil still knows the version.
+        # release is absent from it.
         stub_hab_dirs([])
-        allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
-          .to receive(:current_native_version).and_return('19.4.61')
         pkg = mac_install(dmg_url, version: '19.4.61').find_resource(:dmg_package, 'chef-ice-19.4.61')
         expect(pkg.should_skip?(:install)).to be_falsey
       end

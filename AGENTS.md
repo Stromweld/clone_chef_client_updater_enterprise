@@ -514,8 +514,9 @@ at chef-ice are left alone.
 
 **macOS receipt ids are not the package name** (verified with `pkgutil --pkgs` on macOS 15 arm64):
 omnibus registers `com.getchef.pkg.chef` (older builds `com.chef.chef`), chef-ice registers
-`io.chef.chef-ice.core`. They live in `Helpers::MACOS_PKG_RECEIPTS`; `current_native_version` tries
-them in order. Never forget chef-ice's receipt — `remove_omnibus` only touches omnibus ids.
+`io.chef.chef-ice.core`. They live in `Helpers::MACOS_PKG_RECEIPTS`; `remove_omnibus` looks up its own
+ids through `macos_pkg_receipts`. Keep chef-ice's entry — `remove_omnibus` only touches omnibus ids.
+`current_native_version` has no macOS branch: `install`'s macOS guard is the Habitat package directory.
 
 An earlier concern that `dnf_package`'s bundled `dnf_helper.py` might be missing after `migrate-ice`
 does not apply: removal only runs once already confirmed under chef-ice, so the loaded chef gem's
@@ -961,10 +962,13 @@ file (written by the Habitat package build, never by this stack). `hab_pkg_dirs`
 installer scripts (`-f`) still follow symlinks. It marks a usable release, not proof every file
 arrived.
 
-The early return in `action :install` requires a complete release of the pinned version, not just
-`current_installed_version` agreeing: the native package database or `hab pkg path` can report a
-version whose directory has no `IDENT` (an interrupted migration), and returning early there reports
-"up to date" while the verification never runs. Do not drop the `complete` check.
+The early return in `action :install` compares the pin with the NEWEST complete release only
+(`hab_pkg_dirs(pkg).last`, nil-guarded when nothing is installed). The native package database or
+`hab pkg path` can report a version whose directory has no `IDENT` (an interrupted migration), and
+returning early there reports "up to date" while the verification never runs, so those sources are
+not consulted. Do not compare against *any* release (`.any?`): a rollback pin while a newer release
+exists must reach the install path so the binlink and schedulers are repointed. Do not
+reintroduce `current_installed_version` / `hab pkg list` here.
 
 Behaviour when the pinned version is registered but its release has no `IDENT` (verified per
 platform with the option-A builds):

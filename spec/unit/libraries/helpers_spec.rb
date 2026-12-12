@@ -510,69 +510,6 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
   end
 
-  describe '#current_native_version on macOS' do
-    before { host.fake_platform = 'mac_os_x' }
-
-    def pkgutil(receipt, ok:, stdout: '')
-      so = instance_double(Mixlib::ShellOut, run_command: nil, exitstatus: ok ? 0 : 1, stdout: stdout)
-      allow(Mixlib::ShellOut).to receive(:new).with('pkgutil', '--pkg-info', receipt, timeout: 15).and_return(so)
-    end
-
-    it 'reads the chef-ice DMG receipt io.chef.chef-ice.core' do
-      pkgutil('io.chef.chef-ice.core', ok: true, stdout: "package-id: io.chef.chef-ice.core\nversion: 19.4.61\n")
-      expect(host.current_native_version('chef-ice')).to eq('19.4.61')
-    end
-
-    it 'reads the omnibus receipt com.getchef.pkg.chef before the legacy com.chef.chef' do
-      pkgutil('com.getchef.pkg.chef', ok: true, stdout: "version: 18.11.11\n")
-      expect(Mixlib::ShellOut).to_not receive(:new).with('pkgutil', '--pkg-info', 'com.chef.chef', timeout: 15)
-      expect(host.current_native_version('chef')).to eq('18.11.11')
-    end
-
-    it 'returns nil when both omnibus receipts are absent' do
-      pkgutil('com.getchef.pkg.chef', ok: false)
-      pkgutil('com.chef.chef', ok: false)
-      expect(host.current_native_version('chef')).to be_nil
-    end
-
-    it 'returns nil for a registered receipt without a version line' do
-      pkgutil('io.chef.chef-ice.core', ok: true, stdout: "package-id: io.chef.chef-ice.core\n")
-      expect(host.current_native_version('chef-ice')).to be_nil
-    end
-
-    it 'falls back to the legacy omnibus receipt' do
-      pkgutil('com.getchef.pkg.chef', ok: false)
-      pkgutil('com.chef.chef', ok: true, stdout: "version: 17.10.0\n")
-      expect(host.current_native_version('chef')).to eq('17.10.0')
-    end
-
-    it 'returns nil when no receipt is registered' do
-      pkgutil('io.chef.chef-ice.core', ok: false)
-      expect(host.current_native_version('chef-ice')).to be_nil
-    end
-  end
-
-  describe '#current_installed_version' do
-    it 'prefers the Habitat version when hab reports one' do
-      allow(host).to receive(:current_hab_version).with('chef/chef-infra-client').and_return('19.3.15')
-      expect(host.current_installed_version('chef-ice', 'chef/chef-infra-client')).to eq('19.3.15')
-    end
-
-    it 'falls back to the filesystem glob when hab itself is unavailable' do
-      allow(host).to receive(:current_hab_version).with('chef/chef-infra-client').and_return(nil)
-      allow(host).to receive(:hab_pkg_dirs).with('chef/chef-infra-client')
-                                           .and_return(['/hab/pkgs/chef/chef-infra-client/19.3.15/20260601120000'])
-      expect(host.current_installed_version('chef-ice', 'chef/chef-infra-client')).to eq('19.3.15')
-    end
-
-    it 'falls back to the native package query when neither hab nor the filesystem has an answer' do
-      allow(host).to receive(:current_hab_version).with('chef/chef-infra-client').and_return(nil)
-      allow(host).to receive(:hab_pkg_dirs).with('chef/chef-infra-client').and_return([])
-      allow(host).to receive(:current_native_version).with('chef-ice').and_return('19.1.0')
-      expect(host.current_installed_version('chef-ice', 'chef/chef-infra-client')).to eq('19.1.0')
-    end
-  end
-
   describe '#running_under_omnibus? / #running_under_hab? / #running_hab_ident' do
     it 'recognizes a Linux omnibus install' do
       allow(host).to receive(:running_chef_root).and_return('/opt/chef')

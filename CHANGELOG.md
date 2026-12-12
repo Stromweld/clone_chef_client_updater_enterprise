@@ -34,6 +34,10 @@ This file is used to list changes made in each version of the chef_client_update
 - install: repair a registered-but-incomplete release automatically on RPM (`rpm -U --replacepkgs`),
   DEB (`dpkg -i`), macOS and Windows (`msiexec /i … REINSTALL=ALL REINSTALLMODE=vamus` from the
   downloaded MSI, copied first to the file name Windows Installer recorded at install time)
+- install: the pinned-version early return now compares the pin with the newest complete release
+  (`hab_pkg_dirs.last`) instead of asking `hab pkg list`, the filesystem and the native package
+  database in turn; the internal helpers `current_installed_version`, `current_hab_version` and
+  `current_hab_ident`, and the macOS receipt branch of `current_native_version`, are removed
 - remove_omnibus: empty `/opt/chef` instead of deleting it when it is a mount point
 - macOS (Apple Silicon, macOS 14+) support: Download API architecture `arm64` is sent as `aarch64`,
   `hab` is also found at `/opt/hab/bin/hab`, and `remove_omnibus` deletes the omnibus symlinks left
