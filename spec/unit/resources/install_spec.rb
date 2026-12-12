@@ -147,6 +147,125 @@ describe 'chef_client_updater_enterprise_install' do
     end
   end
 
+  # Pinned-version early return. A pinned version returns early only when the NEWEST
+  # complete release (one with a regular IDENT) is that version. Anything else
+  # must reach the install path: no release at all, an older pin while a newer release
+  # exists (a rollback must still repoint the binlink and schedulers), or a pinned
+  # release whose IDENT is missing or a symlink (the repair path).
+  context 'pinned-version early return' do
+    let(:deb_url) { "https://example.invalid/chef-ice-#{pinned_version}-1_amd64.deb" }
+    let(:env_stale) { 'file[remove stale /tmp/chef_env]' }
+
+    # releases: { 'VERSION/RELEASE' => :regular | :missing | :symlink } describes the
+    # IDENT file of each release directory under the Habitat package root.
+    # native: what dpkg-query reports for chef-ice (nil = not registered).
+    def stub_releases(releases, native: nil)
+      dirs = releases.keys.map { |k| "#{root}/#{k}" }
+      allow(::File).to receive(:executable?).and_return(false)
+      allow(::File).to receive(:directory?).and_call_original
+      allow(::File).to receive(:directory?).with(root).and_return(!dirs.empty?)
+      allow(::File).to receive(:file?).and_call_original
+      allow(::File).to receive(:symlink?).and_call_original
+      allow(::Dir).to receive(:glob).and_call_original
+      allow(::Dir).to receive(:glob).with("#{root}/*/*").and_return(dirs)
+      releases.each do |key, ident|
+        dir = "#{root}/#{key}"
+        allow(::File).to receive(:directory?).with(dir).and_return(true)
+        allow(::File).to receive(:file?).with("#{dir}/IDENT").and_return(ident != :missing)
+        allow(::File).to receive(:symlink?).with("#{dir}/IDENT").and_return(ident == :symlink)
+      end
+      shellout = instance_double(Mixlib::ShellOut, run_command: nil,
+                                                   exitstatus: native ? 0 : 1, stdout: native.to_s)
+      allow(Mixlib::ShellOut).to receive(:new).and_call_original
+      allow(Mixlib::ShellOut).to receive(:new).with(/chef-ice/, anything).and_return(shellout)
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:running_under_omnibus?).and_return(false)
+    end
+
+    def install_run(version, url = deb_url)
+      converge_resource(platform: 'ubuntu', version: '24.04') do
+        chef_client_updater_enterprise_install 'chef-ice' do
+          version version
+          download_url url
+          checksum 'a' * 64
+          manage_binlinks false
+        end
+      end
+    end
+
+    def names(run)
+      run.resource_collection.all_resources.map(&:to_s)
+    end
+
+    def reached_install_path?(run)
+      names(run).include?('dpkg_package[chef-ice]')
+    end
+
+    it 'with no release installed raises nothing and proceeds to install' do
+      stub_releases({})
+      run = nil
+      expect { run = install_run('19.4.61') }.to_not raise_error
+      expect(reached_install_path?(run)).to be true
+      expect(names(run)).to include('ruby_block[verify chef/chef-infra-client 19.4.61 release]')
+    end
+
+    it 'with no release installed but a registered native package still proceeds' do
+      stub_releases({}, native: '19.4.61')
+      expect(reached_install_path?(install_run('19.4.61'))).to be true
+    end
+
+    it 'returns early when the newest complete release is the pin, declaring only the stale settings cleanup' do
+      stub_releases({ '19.4.61/20260601120000' => :regular }, native: '19.4.61')
+      run = install_run('19.4.61')
+      expect(reached_install_path?(run)).to be false
+      expect(names(run)).to include(env_stale)
+      expect(names(run).grep(/\Aremote_file\[/)).to be_empty
+      expect(run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default')).to be_nil
+    end
+
+    it 'returns early when the pin is the newest of several complete releases' do
+      stub_releases({ '19.4.46/20260101000000' => :regular, '19.4.61/20260601120000' => :regular }, native: '19.4.61')
+      run = install_run('19.4.61')
+      expect(reached_install_path?(run)).to be false
+      expect(names(run)).to include(env_stale)
+    end
+
+    it 'does not return early for a pin older than the newest complete release' do
+      stub_releases({ '19.4.46/20260101000000' => :regular, '19.4.61/20260601120000' => :regular }, native: '19.4.61')
+      run = install_run('19.4.46')
+      expect(reached_install_path?(run)).to be true
+      expect(run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default')).to_not be_nil
+    end
+
+    it 'does not return early when the pinned release has no IDENT' do
+      stub_releases({ '19.4.61/20260601120000' => :missing }, native: '19.4.61')
+      run = install_run('19.4.61')
+      expect(reached_install_path?(run)).to be true
+      reinstall = run.find_resource(:execute, 'reinstall chef-ice 19.4.61')
+      expect(reinstall).to_not be_nil
+      expect(reinstall.only_if.all?(&:continue?)).to be true
+    end
+
+    it 'does not return early when the pinned release IDENT is a symlink' do
+      stub_releases({ '19.4.61/20260601120000' => :symlink }, native: '19.4.61')
+      run = install_run('19.4.61')
+      expect(reached_install_path?(run)).to be true
+      reinstall = run.find_resource(:execute, 'reinstall chef-ice 19.4.61')
+      expect(reinstall.only_if.all?(&:continue?)).to be true
+    end
+
+    it 'ignores an incomplete newer release and compares against the newest complete one' do
+      stub_releases({ '19.4.61/20260601120000' => :regular, '19.4.62/20260701120000' => :missing }, native: '19.4.62')
+      expect(reached_install_path?(install_run('19.4.61'))).to be false
+    end
+
+    it "never returns early for version 'latest'" do
+      stub_releases({ '19.4.61/20260601120000' => :regular }, native: '19.4.61')
+      run = install_run('latest', 'https://example.invalid/chef-ice-latest_amd64.deb')
+      expect(reached_install_path?(run)).to be true
+      expect(run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default')).to_not be_nil
+    end
+  end
+
   # Regression coverage for CDN propagation delay: the Commercial Download API
   # advertises a release the moment it is published, but the artifact can take
   # minutes to reach the caller's nearest CDN edge (most visibly for the Windows
