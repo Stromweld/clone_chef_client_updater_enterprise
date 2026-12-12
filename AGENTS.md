@@ -888,17 +888,19 @@ suites as Dokken; never drop a suite to get a job green.
 
 **Ubuntu `localhost` job (real runner as converge target).** `chef-workstation-enterprise` (which
 provides Kitchen and depends on `test-kitchen`) declares `Conflicts: chef-ice`, so it cannot live on
-the machine chef-ice is installed on, and removing it removes Kitchen. A Habitat-only Kitchen
-(`chef/chef-test-kitchen-enterprise`, `current` channel only) is not viable: every `chef/*` Habitat
-package, including `chef/hab` itself via the official install script, returns 401 without a Builder
-token (the license key is not accepted as one). So Kitchen runs in a host-network `ubuntu:24.04`
-container with Workstation installed inside it and reaches the runner over SSH; the runner stays the
-real converge target, and the container's Workstation-owned Habitat tree is not on the target, so
-nothing there needs the cleanup dependent skip. `test_user` logs in with an ephemeral ed25519 key
-(`machine_key`, `ssh_key` in `kitchen.proxy.yml`); `usermod -p '*'` is needed so sshd accepts a key
-login for a passwordless account. No `--force-conflicts` is needed or wanted on the omnibus install.
-macOS and Windows still use `machine_pass`. Follow-up option (not implemented): the Dokken, macOS
-and Windows jobs could use the same container-Kitchen approach if Workstation ever blocks them.
+the machine chef-ice is installed on, and removing it removes Kitchen. Kitchen therefore comes from
+Habitat on the runner: the workflow installs the Habitat CLI (its installer fetches `chef/hab`, so
+it needs the token) and then `chef/chef-test-kitchen-enterprise` with `--channel current`, the only
+channel that holds it (not `stable`), plus its companion `chef/chef-cli` (also `current` only).
+The Kitchen package bundles `test-kitchen`, `kitchen-chef-enterprise`, `kitchen-inspec`, `inspec-core`
+and `net-ssh` (the proxy driver and SSH transport) but not the `chef-cli` executable that the Policyfile
+provisioner needs ("cannot find the chef-cli executables or the chef/chef-cli hab package"); the step
+asserts the gems and `kitchen list` shows `Proxy ChefInfra Inspec Ssh`. Neither package depends on a
+chef-infra-client release, so nothing on this job needs the cleanup dependent skip beyond what the
+suites install. `test_user` logs in with an ephemeral ed25519 key (`machine_key`, `ssh_key` in
+`kitchen.proxy.yml`); `usermod -p '*'` is needed so sshd accepts a key login for a passwordless
+account. No `--force-conflicts` is needed or wanted on the omnibus install. macOS and Windows still
+use `machine_pass`.
 
 **macOS CA bundle workaround (CI only).** The chef-ice 19.4.46.1 macOS DMG is a product bug: the
 Habitat Ruby behind `/usr/local/bin/chef-client` has OpenSSL `DEFAULT_CERT_FILE` pointing at a

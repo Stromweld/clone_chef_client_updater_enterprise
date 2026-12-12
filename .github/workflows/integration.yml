@@ -143,36 +143,50 @@ jobs:
           echo "machine_key=$key" >> "$GITHUB_ENV"
           ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -p ${{ env.machine_port }} "${{ env.machine_user }}@localhost" 'sudo -n true && echo "ssh key login ok"'
-      - name: Start Kitchen container
-        # chef-workstation-enterprise (which provides Kitchen) conflicts with the
-        # chef-ice package this job installs on the runner, and it depends on
-        # test-kitchen, so it cannot be installed on the converge target. Kitchen
-        # runs in a container that shares the host network and reaches the runner
-        # over SSH instead; the runner stays the real converge target. The `chef/*`
-        # Habitat packages cannot be fetched without a Builder token, so a
-        # Habitat-only Kitchen install is not an option here.
+      - name: Install the Habitat CLI
+        # The installer fetches chef/hab from Habitat Builder, which needs the token.
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
         run: |
           set -euo pipefail
-          docker run -d --name kitchen --network host \
-            -e CHEF_LICENSE_KEY -e CHEF_LICENSE -e HAB_LICENSE -e KITCHEN_LOCAL_YAML \
-            -e machine_port -e machine_user -e machine_key \
-            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$GITHUB_WORKSPACE" \
-            ubuntu:24.04 sleep infinity
-          docker exec kitchen bash -euo pipefail -c '
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update -qq
-            apt-get install -y -qq curl ca-certificates git sudo >/dev/null
-            uri="https://chefdownload-commercial.chef.io/stable/chef-workstation-enterprise/metadata?p=ubuntu&pv=24.04&m=$(uname -m)&v=latest&direct=true&license_id=$CHEF_LICENSE_KEY"
-            url="$(curl -fsSL "$uri" | grep -o "\"url\":\"[^\"]*\"" | cut -d\" -f4)"
-            curl -fsSL -o /tmp/chef-workstation-enterprise.deb "$url"
-            apt-get install -y -qq /tmp/chef-workstation-enterprise.deb >/dev/null
-            kitchen version
-          '
-          # Kitchen runs as root in the container on a checkout owned by the runner user.
-          docker exec kitchen git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); Habitat Builder will likely refuse chef/hab"
+            unset HAB_AUTH_TOKEN
+          fi
+          curl -fsSL https://raw.githubusercontent.com/habitat-sh/habitat/main/components/hab/install.sh |
+            sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE bash
+          hab --version
+      - name: Install Test Kitchen from Habitat
+        # chef-workstation-enterprise (which provides Kitchen) conflicts with the chef-ice
+        # package this job installs on the runner, so Kitchen comes from the Habitat package
+        # instead. Both packages are only published in the `current` channel. The Habitat Builder token is
+        # scoped to this step and is not exported to Kitchen or to the converge target.
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); installing the public Habitat packages anonymously"
+            unset HAB_AUTH_TOKEN
+          fi
+          sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE \
+            hab pkg install --channel current --binlink --force chef/chef-test-kitchen-enterprise chef/chef-cli
+          kitchen version
+          # The Policyfile provisioner shells out to the chef-cli executable, which the Kitchen
+          # package does not provide, so its companion package is installed as well.
+          chef-cli --version
+          # Prove the pieces the suites use are inside the package: the Policyfile provisioner
+          # (chef-cli / kitchen-chef-enterprise), the InSpec verifier, the proxy driver and the
+          # SSH transport.
+          gems="$(hab pkg exec chef/chef-test-kitchen-enterprise gem list 2>/dev/null)"
+          echo "$gems" | grep -E '^(test-kitchen|kitchen-chef-enterprise|kitchen-inspec|chef-cli|inspec-core|train-core|net-ssh) '
+          for gem in test-kitchen kitchen-chef-enterprise kitchen-inspec chef-cli inspec-core net-ssh; do
+            echo "$gems" | grep -q "^$gem " || { echo "::error::$gem is missing from chef/chef-test-kitchen-enterprise"; exit 1; }
+          done
+          kitchen list
       - name: Kitchen Converge
         run: |
-          docker exec kitchen kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
+          kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
       - name: Habitat-backed second run (idempotency check)
         if: matrix.suite != 'multi-version'
         run: |
@@ -188,7 +202,7 @@ jobs:
 
           log="${RUNNER_TEMP}/idempotency-${instance}.log"
           cmd='export CHEF_LICENSE=accept-no-persist; export HAB_LICENSE=accept-no-persist; export CHEF_LICENSE_KEY="'"$CHEF_LICENSE_KEY"'"; export TEST_KITCHEN=1; export IS_KITCHEN=true; root=/tmp/kitchen; [ -f /opt/kitchen/client.rb ] && root=/opt/kitchen; sudo -E /bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"'
-          docker exec kitchen kitchen exec "$instance" -c "$cmd" >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
+          kitchen exec "$instance" -c "$cmd" >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
 
           if ! grep -qE 'Infra Phase complete, 0/[1-9][0-9]* resources updated' "$log"; then
             echo "::error::Habitat-backed second run of $instance was not idempotent"
@@ -197,7 +211,7 @@ jobs:
           fi
       - name: Kitchen Verify
         run: |
-          docker exec kitchen kitchen verify ${{ matrix.suite }}-${{ matrix.os }}
+          kitchen verify ${{ matrix.suite }}-${{ matrix.os }}
 
   macos:
     env:

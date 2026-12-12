@@ -15,7 +15,11 @@ This file is used to list changes made in each version of the chef_client_update
   `/usr/local/bin` is created before linking `hab` there
 - CI: macOS runs the same six suites as Linux and Windows; the macOS second run and `remove-omnibus`
   hook export `SSL_CERT_FILE` as a workaround for a chef-ice macOS DMG packaging bug (CA path)
-- CI: the Ubuntu job converges the real runner from a Kitchen container using an ephemeral SSH key
+- CI: the Ubuntu job converges the real runner with Test Kitchen from Habitat
+  (`chef/chef-test-kitchen-enterprise` and `chef/chef-cli` from the `current` channel) over SSH
+  with an ephemeral key, instead of Kitchen in a container
+- CI: `CHEF_LICENSE_KEY` and `HAB_AUTH_TOKEN` are read from repository secrets; the token is scoped to
+  the steps that fetch Habitat packages
 - CI: `multi-version` upgrades from chef-ice 19.3.15 to the latest stable (19.4.46 is not published
   separately) and verifies each transition, including releases cleanup must skip
 - install: hand chef-ice (releases 19.4.46.1 and newer) to the native installer (`rpm_package`,
