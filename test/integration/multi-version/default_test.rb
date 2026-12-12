@@ -2,9 +2,14 @@
 #
 # InSpec Integration Test:: multi-version
 #
-# Verifies the pinned-upgrade scenario driven by the `multi_version` recipe: an
-# pinned chef-ice is installed first, then an UNPINNED `latest`;
-# binlinks are pointed at the newest version and cleanup keeps only that one.
+# Verifies the side-by-side upgrade driven by the `multi_version` recipe: an older
+# pinned chef-ice baseline is installed first (not on macOS, which publishes no
+# older DMG), the releases on disk are recorded in a marker file, then an UNPINNED
+# `latest` is installed, binlinks are pointed at the newest release and cleanup
+# keeps only that one. A release another installed Habitat package depends on (for
+# example the runner's Chef Workstation) must be SKIPPED by cleanup, so the
+# verifier derives from the DEPS/TDEPS files which recorded releases must be gone
+# and which must remain, instead of assuming a fixed answer.
 #
 # The second install is deliberately unpinned, so the version that must survive
 # cleanup changes whenever a newer chef-ice is promoted to stable. Rather than
@@ -58,11 +63,9 @@ pinned = input('expected_chef_ice_version', value: nil)
 expected_version = pinned.is_a?(String) && !pinned.empty? ? pinned : nil
 expected_version ||= published_latest_version(ENV.fetch('CHEF_LICENSE_KEY', nil))
 
-if baseline && expected_version == baseline
-  describe 'side-by-side stable upgrade' do
-    skip "stable is still at the upgrade baseline (#{baseline}); no newer release to test"
-  end
-end
+marker = os.windows? ? 'C:/chef-ice-multi-version-releases.txt' : '/tmp/chef-ice-multi-version-releases.txt'
+pkgs_root = "#{hab_root}/pkgs"
+pkg_root = "#{pkgs_root}/chef/chef-infra-client"
 
 describe command("#{chef_client} --version") do
   its('exit_status') { should eq 0 }
@@ -70,52 +73,102 @@ describe command("#{chef_client} --version") do
   its('stdout') { should include(expected_version) } if expected_version
 end
 
-if os.linux? || os.darwin? || os.windows?
-  pkg_root = "#{hab_root}/pkgs/chef/chef-infra-client"
-  installed =
-    if os.windows?
-      powershell("Get-ChildItem -Directory -Name '#{pkg_root}'")
-    else
-      command("ls -1 #{pkg_root}")
-    end
-  retained_dirs = installed.stdout.lines.map(&:strip).reject(&:empty?)
-  retained_version = retained_dirs.grep(/\A\d+(\.\d+)*\z/).max_by { |v| Gem::Version.new(v) }
+# Release idents ("chef/chef-infra-client/VERSION/RELEASE") currently on disk.
+current_idents =
+  if os.windows?
+    powershell("Get-ChildItem -Directory '#{pkg_root}/*' | Get-ChildItem -Directory | ForEach-Object { 'chef/chef-infra-client/' + $_.Parent.Name + '/' + $_.Name }").stdout
+  else
+    command("find #{pkg_root} -mindepth 2 -maxdepth 2 -type d | sed 's|^#{hab_root}/pkgs/||'").stdout
+  end.lines.map(&:strip).reject(&:empty?).sort
 
-  describe retained_dirs do
+# Installed packages whose DEPS/TDEPS list `ident` (one ident per line).
+dependents_of = lambda do |ident|
+  out =
+    if os.windows?
+      powershell("Get-ChildItem -Path '#{pkgs_root}' -Recurse -Include DEPS,TDEPS -File -ErrorAction SilentlyContinue | " \
+                 "Select-String -Pattern ('^' + [regex]::Escape('#{ident}') + '\\s*$') | ForEach-Object { $_.Path }").stdout
+    else
+      command("grep -lxF -- '#{ident}' #{pkgs_root}/*/*/*/*/DEPS #{pkgs_root}/*/*/*/*/TDEPS 2>/dev/null").stdout
+    end
+  out.lines.map(&:strip).reject(&:empty?)
+end
+
+# The marker was written by the recipe after the baseline install and before the
+# upgrade and cleanup. Without it nothing proves a side-by-side ever existed.
+describe file(marker) do
+  it { should exist }
+end
+
+recorded = file(marker).content.to_s.lines.filter_map { |l| l.strip.delete_prefix('ident=') if l.start_with?('ident=') }
+final_idents = expected_version ? current_idents.select { |i| i.split('/')[2] == expected_version } : []
+older = recorded.reject { |i| i.split('/')[2] == expected_version }
+
+if baseline && !os.darwin?
+  describe 'recorded releases before the upgrade' do
+    subject { recorded.map { |i| i.split('/')[2] } }
+    it { should include(baseline) }
+  end
+end
+
+if os.darwin? && older.empty?
+  describe 'older release kept side by side on macOS' do
+    skip 'no older chef-infra-client release was present before the upgrade (macOS publishes no DMG older than 19.4.46.1 and no Workstation release was found)'
+  end
+else
+  describe 'releases that existed before the upgrade' do
+    subject { older }
     it { should_not be_empty }
   end
+end
 
-  describe 'retained chef-infra-client version count' do
-    subject { retained_dirs.length }
-    it { should eq 1 }
-  end
-
-  describe 'retained chef-infra-client version vs latest published chef-ice' do
-    if expected_version
-      subject { retained_version }
-      it { should eq expected_version }
-    else
-      skip 'could not resolve the latest published chef-ice version ' \
-           '(CHEF_LICENSE_KEY unset or Commercial Download API unreachable)'
-    end
-  end
-
-  describe file(chef_client) do
-    it { should exist }
-    if os.windows?
-      if retained_version
-        its('content') { should match(%r{hab[\\/]pkgs[\\/]chef[\\/]chef-infra-client[\\/]#{Regexp.escape(retained_version)}[\\/]}) }
-      end
-    else
-      it { should be_symlink }
-      its('link_path') { should include("#{pkg_root}/") }
-      its('link_path') { should include("#{pkg_root}/#{retained_version}/") } if retained_version
-    end
-  end
-
-  if baseline && expected_version && expected_version != baseline
-    describe file("#{pkg_root}/#{baseline}") do
+older.each do |ident|
+  owners = dependents_of.call(ident)
+  if owners.empty?
+    # Cleanup must have removed it.
+    describe file("#{pkgs_root}/#{ident}") do
       it { should_not exist }
     end
+  else
+    # Another installed package depends on it, so cleanup must have skipped it.
+    describe file("#{pkgs_root}/#{ident}/IDENT") do
+      it("is kept because #{owners.length} package(s) depend on #{ident}") { should exist }
+    end
+  end
+end
+
+if expected_version
+  describe 'newest release' do
+    subject { final_idents }
+    its('length') { should eq 1 }
+  end
+
+  final_idents.each do |ident|
+    describe file("#{pkgs_root}/#{ident}/IDENT") do
+      it { should be_file }
+      it { should_not be_symlink }
+    end
+  end
+
+  describe 'retained chef-infra-client releases' do
+    subject { current_idents }
+    it 'are the newest release plus any older release another package depends on' do
+      kept = older.reject { |i| dependents_of.call(i).empty? }
+      should eq((final_idents + kept).uniq.sort)
+    end
+  end
+else
+  describe 'retained chef-infra-client release vs latest published chef-ice' do
+    skip 'could not resolve the latest published chef-ice version ' \
+         '(CHEF_LICENSE_KEY unset or Commercial Download API unreachable)'
+  end
+end
+
+describe file(chef_client) do
+  it { should exist }
+  if os.windows?
+    its('content') { should match(%r{hab[\\/]pkgs[\\/]chef[\\/]chef-infra-client[\\/]#{Regexp.escape(expected_version)}[\\/]}) } if expected_version
+  else
+    it { should be_symlink }
+    its('link_path') { should include("#{pkg_root}/#{expected_version}/") } if expected_version
   end
 end
