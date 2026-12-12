@@ -279,13 +279,15 @@ module ChefClientUpdaterEnterprise
     # version/release. Compares on the trailing ORIGIN/NAME/VERSION/RELEASE ident
     # rather than the whole string so the drive/root prefix and separator style the
     # shim happens to use are irrelevant (hab_pkg_dirs yields forward slashes on
-    # Windows; `hab pkg binlink` writes backslashes).
+    # Windows; `hab pkg binlink` writes backslashes). The ident must stand alone, so
+    # 19.3.15 does not match 19.3.150 and `chef` does not match `xchef`. Shared by
+    # chef_client_hab_binary_path and the binlinks resource's idempotency guard.
     def windows_binlink_targets?(path, target_dir)
       return false unless target_dir
       return false unless ::File.exist?(path)
 
       ident = target_dir.tr('\\', '/').split('/').last(4).join('\\')
-      ::File.read(path).tr('/', '\\').include?(ident)
+      ::File.read(path).tr('/', '\\').match?(/(?<![\w.-])#{Regexp.escape(ident)}(?![\w.-])/)
     rescue Errno::ENOENT
       false
     end

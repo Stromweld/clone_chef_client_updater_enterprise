@@ -427,6 +427,59 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
   end
 
+  describe '#windows_binlink_targets?' do
+    let(:tmp) { Dir.mktmpdir('shim-spec') }
+    let(:shim) { File.join(tmp, 'chef-client.bat') }
+    let(:target) { 'C:/hab/pkgs/chef/chef-infra-client/19.3.15/20260601120000' }
+
+    after { FileUtils.remove_entry(tmp) }
+
+    def write_shim(text)
+      File.write(shim, text)
+    end
+
+    it 'is true when the shim names the target release with backslashes' do
+      write_shim('@"C:\\hab\\pkgs\\chef\\chef-infra-client\\19.3.15\\20260601120000\\bin\\chef-client.bat" %*')
+      expect(host.windows_binlink_targets?(shim, target)).to be true
+    end
+
+    it 'normalizes separators, so a forward-slash shim matches too' do
+      write_shim('@"C:/hab/pkgs/chef/chef-infra-client/19.3.15/20260601120000/bin/chef-client.bat" %*')
+      expect(host.windows_binlink_targets?(shim, target)).to be true
+    end
+
+    it 'ignores the drive and root prefix' do
+      write_shim('@"D:\\data\\hab\\pkgs\\chef\\chef-infra-client\\19.3.15\\20260601120000\\bin\\chef-client.bat" %*')
+      expect(host.windows_binlink_targets?(shim, target)).to be true
+    end
+
+    it 'does not let 19.3.15 match a shim naming 19.3.150' do
+      write_shim('@"C:\\hab\\pkgs\\chef\\chef-infra-client\\19.3.150\\20260601120000\\bin\\chef-client.bat" %*')
+      expect(host.windows_binlink_targets?(shim, target)).to be false
+    end
+
+    it 'does not match another release of the same version' do
+      write_shim('@"C:\\hab\\pkgs\\chef\\chef-infra-client\\19.3.15\\20260101000000\\bin\\chef-client.bat" %*')
+      expect(host.windows_binlink_targets?(shim, target)).to be false
+    end
+
+    it 'does not match a release with an extra trailing character' do
+      write_shim('@"C:\\hab\\pkgs\\chef\\chef-infra-client\\19.3.15\\202606011200001\\bin\\chef-client.bat" %*')
+      expect(host.windows_binlink_targets?(shim, target)).to be false
+    end
+
+    it 'does not match an origin that merely ends with the same text' do
+      write_shim('@"C:\\hab\\pkgs\\xchef\\chef-infra-client\\19.3.15\\20260601120000\\bin\\chef-client.bat" %*')
+      expect(host.windows_binlink_targets?(shim, target)).to be false
+    end
+
+    it 'is false when the shim does not exist or there is no target' do
+      expect(host.windows_binlink_targets?(shim, target)).to be false
+      write_shim('anything')
+      expect(host.windows_binlink_targets?(shim, nil)).to be false
+    end
+  end
+
   describe '#regular_ident?' do
     it 'accepts only a regular file, not a symlink, directory or missing path' do
       Dir.mktmpdir do |dir|

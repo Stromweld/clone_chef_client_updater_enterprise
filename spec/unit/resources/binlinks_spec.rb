@@ -264,6 +264,16 @@ describe 'chef_client_updater_enterprise_binlinks' do
         expect(skip?).to be_falsey
       end
 
+      it 'does not let a release with an extra trailing character match' do
+        write_shim("#{root}/19.4.61/202606011200001")
+        expect(skip?).to be_falsey
+      end
+
+      it 'does not let a different origin ending in the same name match' do
+        File.write(shim, '@"C:\hab\pkgs\xchef\chef-infra-client\19.4.61\20260601120000\bin\chef-client.bat" %*')
+        expect(skip?).to be_falsey
+      end
+
       it 'matches a shim written with backslashes against forward-slash package dirs' do
         File.write(shim, '@"C:\hab\pkgs\chef\chef-infra-client\19.4.61\20260601120000\bin\chef-client.bat" %*')
         expect(skip?).to be_truthy

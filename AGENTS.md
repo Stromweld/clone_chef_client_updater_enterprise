@@ -359,8 +359,8 @@ that the binlink is unmanaged or stale, not noise.
 
 `windows_binlink_targets?` compares only the trailing `ORIGIN/NAME/VERSION/RELEASE` ident, because
 `hab_pkg_dirs` yields forward slashes on Windows while `hab pkg binlink` writes backslashes; it
-normalizes separators and requires the full four-segment ident so `19.3.15` cannot match a shim
-naming `19.3.150`.
+normalizes separators and requires the full four-segment ident, standing alone (no adjacent word
+character, `.` or `-`), so `19.3.15` cannot match a shim naming `19.3.150`.
 
 In practice the fallback is dormant: the reconverge `ruby_block` is driven by a `:delayed`
 notification, and `Chef::Runner#converge` drains those only after every declared resource —
@@ -476,12 +476,13 @@ platform-default destinations: `/bin` on Linux, `/usr/local/bin` on macOS, and `
 true the installer binlinks and `binlinks` is declared as well.
 
 `:create`'s `execute` MUST stay idempotent on every platform: the installer's migrate-ice already
-creates the binlink as a side effect when `manage_binlinks` is true, so the `not_if` (`binlink_current?` /
-`binlink_current_windows?`, both `action_class` methods in `resources/binlinks.rb`) is satisfied
-immediately and `hab pkg binlink` never re-runs in practice. Linux/macOS check via
-`File.symlink?`/`File.readlink`; Windows binlinks are generated `.bat` shims (never true symlinks),
-so they instead check whether the shim's content already references the resolved install path. Do
-not remove either guard.
+creates the binlink as a side effect when `manage_binlinks` is true, so the `not_if`
+(`binlink_current?` in `resources/binlinks.rb` on Linux/macOS, `Helpers#windows_binlink_targets?` on
+Windows) is satisfied immediately and `hab pkg binlink` never re-runs in practice. Linux/macOS check
+via `File.symlink?`/`File.readlink`; Windows binlinks are generated `.bat` shims (never true
+symlinks), so they instead check whether the shim's content already references the resolved release.
+The Windows check is the same helper the scheduler path uses, so the two cannot disagree. Do not
+remove either guard.
 
 Stale-destination cleanup on Linux/macOS uses a `file` resource with `action :delete`, not a
 `ruby_block` calling `::File.unlink` — `file` is idempotent and why-run aware and correctly reports

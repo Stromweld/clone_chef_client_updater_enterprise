@@ -34,20 +34,25 @@ default_action :create
 action_class do
   include ChefClientUpdaterEnterprise::Helpers
 
-  def resolved_ident
+  # The release directory to binlink: the newest for version 'latest', else the newest
+  # of the requested version. Nil when nothing is installed.
+  def resolved_dir
     dirs = hab_pkg_dirs(new_resource.habitat_package)
     return if dirs.empty?
 
     if new_resource.version == 'latest'
-      target_dir = dirs.last
+      dirs.last
     else
-      target_dir = dirs.select { |d| hab_dir_version(d) == new_resource.version }.last
-      raise Chef::Exceptions::ValidationFailed,
-            "chef_client_updater_enterprise_binlinks: Requested version '#{new_resource.version}' " \
-            "not found in Habitat package store. Installed dirs: #{dirs.join(', ')}" unless target_dir
+      dirs.select { |d| hab_dir_version(d) == new_resource.version }.last ||
+        raise(Chef::Exceptions::ValidationFailed,
+              "chef_client_updater_enterprise_binlinks: Requested version '#{new_resource.version}' " \
+              "not found in Habitat package store. Installed dirs: #{dirs.join(', ')}")
     end
+  end
 
-    hab_ident_for_dir(new_resource.habitat_package, target_dir)
+  def resolved_ident
+    dir = resolved_dir
+    hab_ident_for_dir(new_resource.habitat_package, dir) if dir
   end
 
   # True when `dest` is already a symlink pointing into the resolved package's
@@ -60,17 +65,6 @@ action_class do
     return false unless ::File.symlink?(dest)
 
     ::File.readlink(dest).include?("/#{ident}/")
-  rescue Errno::ENOENT
-    false
-  end
-
-  # Windows equivalent of `binlink_current?`. Habitat's Windows binlink target
-  # is a generated `.bat` shim (not a true filesystem symlink)
-  def binlink_current_windows?(dest, ident)
-    return false unless ident
-    return false unless ::File.exist?(dest)
-
-    ::File.read(dest).include?("\\#{ident.tr('/', '\\')}\\")
   rescue Errno::ENOENT
     false
   end
@@ -124,7 +118,7 @@ action :create do
       }
       environment hab_env
       not_if { hab_pkg_dirs(new_resource.habitat_package).empty? }
-      not_if { binlink_current_windows?(chef_client_binlink_path, resolved_ident) }
+      not_if { windows_binlink_targets?(chef_client_binlink_path, resolved_dir) }
     end
 
     windows_path dest_dir do
