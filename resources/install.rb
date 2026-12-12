@@ -282,6 +282,18 @@ action :install do
 
   reconverge = 'chef_client_updater_enterprise_scheduler_reconvergence[default]'
 
+  # Every installer step is bracketed the same way: its settings (the /tmp/chef_env file
+  # or the Windows license key env var, when there is one) are created :before it runs and
+  # removed :delayed, and the schedulers are repointed :delayed. Targets are string
+  # references; the :before target must be declared before the notifier (unified_mode).
+  notify_installer = lambda do |res, settings|
+    if settings
+      res.notifies :create, settings, :before
+      res.notifies :delete, settings, :delayed
+    end
+    res.notifies :reconverge, reconverge, :delayed
+  end
+
   if windows?
     # PowerShell's PostInstall custom action reads CHEF_LICENSE_KEY only from the
     # environment, so it is set Machine-scoped just for the msiexec run. `:before`
@@ -315,11 +327,7 @@ action :install do
       # The MSI runs migrate-ice inside the transaction: 7-13 minutes observed.
       timeout 1800
       action :install
-      if license_env
-        notifies :create, license_env, :before
-        notifies :delete, license_env, :delayed
-      end
-      notifies :reconverge, reconverge, :delayed
+      notify_installer.call(self, license_env)
     end
 
     # Same failure mode as RPM/DEB: the MSI stays registered when migrate-ice
@@ -353,11 +361,7 @@ action :install do
         returns [0, 3010]
         timeout 1800
         only_if { repair_needed.call }
-        if license_env
-          notifies :create, license_env, :before
-          notifies :delete, license_env, :delayed
-        end
-        notifies :reconverge, reconverge, :delayed
+        notify_installer.call(self, license_env)
       end
     end
   else
@@ -394,9 +398,7 @@ action :install do
         type 'pkg'
         volumes_dir lazy { "Chef Infra Client #{resolve_pkg_version.call}" }
         not_if { already_current.call }
-        notifies :create, chef_env, :before
-        notifies :delete, chef_env, :delayed
-        notifies :reconverge, reconverge, :delayed
+        notify_installer.call(self, chef_env)
       end
     elsif platform_family?('debian')
       # :upgrade when the native package is already registered, else :install.
@@ -406,9 +408,7 @@ action :install do
         version pkg_version if pkg_version
         action deb_action
         not_if { already_current.call }
-        notifies :create, chef_env, :before
-        notifies :delete, chef_env, :delayed
-        notifies :reconverge, reconverge, :delayed
+        notify_installer.call(self, chef_env)
       end
 
       # Same failure mode as RPM below: dpkg records the version even when
@@ -420,9 +420,7 @@ action :install do
           command ['dpkg', '-i', pkg_path]
           environment('DEBIAN_FRONTEND' => 'noninteractive')
           only_if { !deb_pkg.updated_by_last_action? && !already_current.call && native_version_installed?(new_resource.product_name, pkg_version) }
-          notifies :create, chef_env, :before
-          notifies :delete, chef_env, :delayed
-          notifies :reconverge, reconverge, :delayed
+          notify_installer.call(self, chef_env)
         end
       end
     else
@@ -435,9 +433,7 @@ action :install do
         version pkg_version if pkg_version
         action rpm_action
         not_if { already_current.call }
-        notifies :create, chef_env, :before
-        notifies :delete, chef_env, :delayed
-        notifies :reconverge, reconverge, :delayed
+        notify_installer.call(self, chef_env)
       end
 
       # rpm records a package even when its %post (migrate-ice) fails, so a
@@ -452,9 +448,7 @@ action :install do
         execute "reinstall #{new_resource.product_name} #{pkg_version}" do
           command ['rpm', '-U', '--replacepkgs', pkg_path]
           only_if { !rpm_pkg.updated_by_last_action? && !already_current.call && native_version_installed?(new_resource.product_name, pkg_version) }
-          notifies :create, chef_env, :before
-          notifies :delete, chef_env, :delayed
-          notifies :reconverge, reconverge, :delayed
+          notify_installer.call(self, chef_env)
         end
       end
     end
