@@ -320,7 +320,7 @@ module ChefClientUpdaterEnterprise
     end
 
     # Sort key for a .../VERSION/RELEASE directory: [valid, numbers, plain, extension,
-    # release, path]. Mirrors habitat_core's version_sort and by_parts_cmp:
+    # release, version text]. Mirrors habitat_core's version_sort and by_parts_cmp:
     #
     # * the version is the first run of digits and dots (the regex is unanchored, as in
     #   Habitat's split_version) followed by an optional extension; each dot-separated
@@ -332,23 +332,24 @@ module ChefClientUpdaterEnterprise
     # * equal versions fall back to the release, compared as text.
     #
     # Habitat treats an unparseable version as "less than" whatever it is compared with,
-    # which is not a total order. Here such a directory gets valid 0 and so sorts below
-    # every parseable one (never raising and never outranking a real release), ordered
-    # among itself by release then path. Every key has the same shape and types, so
-    # sort_by never compares across types. Plain Ruby, no Gem::Version: that class
+    # which is not a total order. Here such a directory gets a leading 0 and so sorts
+    # below every parseable one (never raising and never outranking a real release),
+    # ordered among itself by release. The version text ends the key only so equal
+    # keys stay deterministic. Every key has the same shape and types, so sort_by never
+    # compares across types. Plain Ruby, no Gem::Version: that class
     # rejects extensions Habitat accepts and ranks them differently.
     def hab_release_sort_key(dir)
       version = hab_dir_version(dir).to_s
       release = ::File.basename(dir)
       match = version.match(/([\d.]+)(.+)?/)
       parts = match && match[1].split('.', -1)
-      return [0, [], 0, '', release, dir] unless parts&.all? { |part| part.match?(/\A\d+\z/) }
+      return [0, [], 0, '', release, version] unless parts&.all? { |part| part.match?(/\A\d+\z/) }
 
       numbers = parts.map(&:to_i)
       numbers.pop while numbers.last&.zero?
       extension = match[2]
       extension = extension[1..] if extension && extension.length > 1 && extension.start_with?('-')
-      [1, numbers, extension ? 0 : 1, extension.to_s, release, dir]
+      [1, numbers, extension ? 0 : 1, extension.to_s, release, version]
     end
 
     # The newest complete release directory of `pkg` for `version`, or nil, where

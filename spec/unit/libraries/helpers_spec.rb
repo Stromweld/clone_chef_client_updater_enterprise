@@ -677,11 +677,13 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
 
     it 'treats missing trailing segments as zero and falls back to the release' do
+      allow(::Dir).to receive(:glob).and_wrap_original { |m, *args| m.call(*args).reverse }
       expect(listing('19.4.46.0/20260101000000', '19.4.46/20260201000000'))
         .to eq(['19.4.46.0/20260101000000', '19.4.46/20260201000000'])
     end
 
-    it 'breaks a tie within the same version by release' do
+    it 'breaks a tie within the same version by release, whatever the enumeration order' do
+      allow(::Dir).to receive(:glob).and_wrap_original { |m, *args| m.call(*args).reverse }
       expect(listing('19.4.46.1/20261210085019', '19.4.46.1/20261101000000'))
         .to eq(['19.4.46.1/20261101000000', '19.4.46.1/20261210085019'])
     end
