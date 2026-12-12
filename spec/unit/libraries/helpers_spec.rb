@@ -822,9 +822,32 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
   end
 
+  describe '#commercial_api_get' do
+    let(:license_key) { 'free-deadbeef-0000-1111-2222-333344445555-9999' }
+    let(:path) { "/stable/chef-ice/metadata?license_id=#{license_key}" }
+
+    it 'redacts the license key from SSL validation errors' do
+      require 'chef/http/simple'
+      http = instance_double(Chef::HTTP::Simple)
+      allow(Chef::HTTP::Simple).to receive(:new).and_return(http)
+      allow(http).to receive(:get)
+        .and_raise(OpenSSL::SSL::SSLError, "failed to connect to https://example.invalid#{path}")
+
+      expect { host.commercial_api_get(path, license_key) }
+        .to raise_error(OpenSSL::SSL::SSLError) { |error|
+          expect(error.message).to include('REDACTED')
+          expect(error.message).not_to include(license_key)
+        }
+    end
+  end
+
   describe '#scrub_license_key' do
     it 'redacts the key anywhere it appears' do
       expect(host.scrub_license_key('a=key&b=key', 'key')).to eq('a=REDACTED&b=REDACTED')
+    end
+
+    it 'redacts the URL-encoded form of the key' do
+      expect(host.scrub_license_key('license_id=a%2Bb', 'a+b')).to eq('license_id=REDACTED')
     end
 
     it 'passes the text through when no key is set' do

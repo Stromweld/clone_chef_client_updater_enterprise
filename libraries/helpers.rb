@@ -25,6 +25,7 @@ require 'socket'
 require 'timeout'
 require 'tmpdir'
 require 'rexml/document'
+require 'openssl'
 
 module ChefClientUpdaterEnterprise
   module Helpers
@@ -479,6 +480,10 @@ module ChefClientUpdaterEnterprise
         end
         raise "Chef Commercial Download API request failed after #{attempt} attempts: " \
               "#{scrub_license_key(e.message, license_key)}"
+      rescue OpenSSL::SSL::SSLError => e
+        raise OpenSSL::SSL::SSLError,
+              'Chef Commercial Download API SSL validation failed: ' \
+              "#{scrub_license_key(e.message, license_key)}"
       rescue Net::HTTPClientException, Net::HTTPFatalError => e
         response = e.respond_to?(:response) ? e.response : nil
         code = response ? response.code.to_s : ''
@@ -504,7 +509,9 @@ module ChefClientUpdaterEnterprise
     def scrub_license_key(text, license_key)
       return text.to_s if license_key.nil? || license_key.to_s.empty?
 
-      text.to_s.gsub(license_key.to_s, 'REDACTED')
+      text.to_s
+          .gsub(license_key.to_s, 'REDACTED')
+          .gsub(URI.encode_www_form_component(license_key.to_s), 'REDACTED')
     end
 
     # Extracts the package file extension (without the leading dot) from a download
