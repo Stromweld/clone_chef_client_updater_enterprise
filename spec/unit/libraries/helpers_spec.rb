@@ -848,11 +848,10 @@ describe ChefClientUpdaterEnterprise::Helpers do
   end
 
   # The Commercial Download API replaced the mixlib-install gem (see AGENTS.md
-  # "Package Metadata Comes From the Commercial Download API, Not mixlib-install").
-  # These specs pin the two behaviors that silently regress if the request is built
-  # wrong: `direct=true` (without it the API hands back a /download handler URL with
-  # no package extension, and resources/install.rb then skips checksum verification
-  # entirely) and license-key scrubbing on every error path.
+  # "Commercial Download API"). These specs pin the two behaviors that silently
+  # regress if the request is built wrong: `direct=true` (without it the API hands
+  # back a /download handler URL with no package extension, and resources/install.rb
+  # cannot derive a package type from it) and license-key scrubbing on every error path.
   describe '#commercial_artifact_metadata' do
     let(:license_key) { 'free-deadbeef-0000-1111-2222-333344445555-9999' }
     let(:body) do

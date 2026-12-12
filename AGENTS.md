@@ -492,6 +492,10 @@ stale *regular file* (an old omnibus binary at `/bin/chef-client`) from a symlin
 already replaces a symlink whose target changed. Deleting a correct symlink every converge is
 exactly what previously made this resource non-idempotent.
 
+`spec/unit/resources/binlinks_spec.rb` pins the binlinks guards at the resource boundary with real
+files in a temp directory (symlink, stale regular file, `.bat` shim) and a stand-in `win32/registry`
+for the `windows_path` guard.
+
 ## Omnibus Removal
 
 `remove_omnibus` removes ONLY `legacy_omnibus_package` (default `chef`) via the native package

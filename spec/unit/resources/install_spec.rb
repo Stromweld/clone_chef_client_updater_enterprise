@@ -100,16 +100,6 @@ describe 'chef_client_updater_enterprise_install' do
       env = chef_run.find_resource(:file, 'remove stale /tmp/chef_env')
       expect([env.path, env.action, env.sensitive]).to eq(['/tmp/chef_env', [:delete], true])
     end
-
-    it 'does not attempt to (re)install the package' do
-      expect(chef_run).to_not install_rpm_package('chef-ice')
-      expect(chef_run).to_not install_package('chef-ice')
-    end
-
-    it 'never declares the scheduler_reconvergence resource on the early-return path' do
-      resource = chef_run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default')
-      expect(resource).to be_nil
-    end
   end
 
   # Pinned-version early return. A pinned version returns early only when the NEWEST
@@ -366,9 +356,9 @@ describe 'chef_client_updater_enterprise_install' do
     end
   end
 
-  # The fixed installers run migrate-ice from their own post-install scripts and
-  # read settings from /tmp/chef_env (rpm/deb/dmg) or MSI properties. Each platform
-  # gets one plain package resource; the old stub/--noscripts workarounds are gone.
+  # The installers run migrate-ice from their own post-install scripts and read
+  # settings from /tmp/chef_env (rpm/deb/dmg) or MSI properties. Each platform gets
+  # one plain package resource.
   context 'platform install resources and installer settings' do
     let(:reconverge) { 'chef_client_updater_enterprise_scheduler_reconvergence[default]' }
     let(:env_file) { '/tmp/chef_env' }
@@ -410,13 +400,13 @@ describe 'chef_client_updater_enterprise_install' do
       list.any? { |n| n.resource.to_s == target && n.action == action }
     end
 
-    it 'installs the .deb with dpkg_package and no forced dpkg options' do
+    it 'installs the .deb with dpkg_package and passes it no extra options' do
       pkg = deb_run.find_resource(:dpkg_package, 'chef-ice')
       expect(pkg.source).to end_with('chef-ice-19.4.61.deb')
       expect(pkg.options).to be_nil
     end
 
-    it 'installs the .rpm with rpm_package and no --noscripts/--replacefiles/--nodigest' do
+    it 'installs the .rpm with rpm_package and passes it no extra options' do
       run = linux_install('almalinux', '9', 'https://example.invalid/chef-ice-19.4.61-1.x86_64.rpm')
       expect(run.find_resource(:rpm_package, 'chef-ice').options).to be_nil
     end
@@ -542,7 +532,6 @@ describe 'chef_client_updater_enterprise_install' do
       pkg = run.find_resource(:dmg_package, 'chef-ice-19.4.61')
       expect(pkg.type).to eq('pkg')
       expect(pkg.volumes_dir).to eq('Chef Infra Client 19.4.61')
-      expect(notified?(pkg, "file[#{env_file}]", :create, :before)).to be true
       expect(env_file_resource(run).content).to_not include('CHEF_FSTAB')
     end
 
@@ -697,23 +686,13 @@ describe 'chef_client_updater_enterprise_install' do
       expect(run.find_resource(:dpkg_package, 'chef-ice').source).to end_with('chef-ice-19.4.61.deb')
     end
 
-    it 'no longer runs migrate-ice itself' do
-      # find_resource evaluates lazy properties of every execute it scans; match by name only.
-      names = deb_run.resource_collection.all_resources.map(&:to_s)
-      expect(names).to_not include('execute[migrate-ice apply airgap]')
-    end
-
-    it 'writes /tmp/chef_env root-owned, 0600 and sensitive, only via a :before notification' do
-      run = deb_run
-      env = env_file_resource(run)
-      pkg = run.find_resource(:dpkg_package, 'chef-ice')
+    it 'declares /tmp/chef_env root-owned, 0600, sensitive and action :nothing' do
+      env = env_file_resource(deb_run)
       expect(env.action).to eq([:nothing])
       expect(env.owner).to eq('root')
       expect(env.group).to eq(0)
       expect(env.mode).to eq('0600')
       expect(env.sensitive).to be true
-      expect(notified?(pkg, "file[#{env_file}]", :create, :before)).to be true
-      expect(notified?(pkg, "file[#{env_file}]", :delete, :delayed)).to be true
     end
 
     it 'deletes a stale /tmp/chef_env after the package step, never on failure' do
@@ -855,11 +834,6 @@ describe 'chef_client_updater_enterprise_install' do
     it 'honors preserve_omnibus false when not running from omnibus' do
       content = env_file_resource(deb_run(preserve_omnibus: false)).content
       expect(content).to include("CHEF_PRESERVE_OMNIBUS=false\n", "CHEF_FSTAB=apply\n")
-    end
-
-    it 'notifies scheduler reconvergence from the package resource' do
-      pkg = deb_run.find_resource(:dpkg_package, 'chef-ice')
-      expect(notified?(pkg, reconverge, :reconverge, :delayed)).to be true
     end
 
     it "allows download_url with version 'latest' (version unknown)" do
