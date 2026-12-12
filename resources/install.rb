@@ -277,7 +277,7 @@ action :install do
   hab_pkg = new_resource.habitat_package
   already_current = lambda do
     version = resolve_pkg_version.call
-    version && hab_pkg_dirs(hab_pkg).any? { |d| hab_dir_version(d) == version }
+    version && !hab_pkg_dir_for(hab_pkg, version).nil?
   end
 
   reconverge = 'chef_client_updater_enterprise_scheduler_reconvergence[default]'

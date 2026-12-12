@@ -40,14 +40,10 @@ action_class do
     dirs = hab_pkg_dirs(new_resource.habitat_package)
     return if dirs.empty?
 
-    if new_resource.version == 'latest'
-      dirs.last
-    else
-      dirs.select { |d| hab_dir_version(d) == new_resource.version }.last ||
-        raise(Chef::Exceptions::ValidationFailed,
-              "chef_client_updater_enterprise_binlinks: Requested version '#{new_resource.version}' " \
-              "not found in Habitat package store. Installed dirs: #{dirs.join(', ')}")
-    end
+    hab_pkg_dir_for(new_resource.habitat_package, new_resource.version) ||
+      raise(Chef::Exceptions::ValidationFailed,
+            "chef_client_updater_enterprise_binlinks: Requested version '#{new_resource.version}' " \
+            "not found in Habitat package store. Installed dirs: #{dirs.join(', ')}")
   end
 
   def resolved_ident

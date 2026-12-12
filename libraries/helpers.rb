@@ -258,13 +258,7 @@ module ChefClientUpdaterEnterprise
     # for every chef_client_* scheduler resource's chef_binary_path — short-circuits
     # to exactly this shim on Windows.
     def chef_client_hab_binary_path(pkg, version = nil)
-      dirs = hab_pkg_dirs(pkg)
-      target_dir =
-        if version && version != 'latest'
-          dirs.select { |d| hab_dir_version(d) == version }.last
-        else
-          dirs.last
-        end
+      target_dir = hab_pkg_dir_for(pkg, version)
       return unless target_dir
 
       if windows?
@@ -316,6 +310,17 @@ module ChefClientUpdaterEnterprise
       ::Dir.glob("#{root}/*/*")
            .select { |d| ::File.directory?(d) && regular_ident?(::File.join(d, 'IDENT')) }
            .sort_by { |d| ::File.basename(d) }
+    end
+
+    # The newest complete release directory of `pkg` for `version`, or nil. A nil or
+    # 'latest' version means the newest release of any version; an explicit version
+    # means the newest release of exactly that version, so a rollback pin is never
+    # silently resolved to a newer release.
+    def hab_pkg_dir_for(pkg, version = nil)
+      dirs = hab_pkg_dirs(pkg)
+      return dirs.last if version.nil? || version == 'latest'
+
+      dirs.select { |d| hab_dir_version(d) == version }.last
     end
 
     # Extracts the VERSION component (second-to-last path segment) from a

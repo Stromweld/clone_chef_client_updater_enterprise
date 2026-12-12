@@ -427,6 +427,43 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
   end
 
+  describe '#hab_pkg_dir_for' do
+    let(:old_dir) { '/hab/pkgs/chef/chef-infra-client/19.2.12/20260101090000' }
+    let(:mid_dir) { '/hab/pkgs/chef/chef-infra-client/19.3.15/20260301090000' }
+    let(:new_dir) { '/hab/pkgs/chef/chef-infra-client/19.3.15/20260601120000' }
+
+    before do
+      allow(host).to receive(:hab_pkg_dirs).with('chef/chef-infra-client').and_return([old_dir, mid_dir, new_dir])
+    end
+
+    it 'returns the newest release overall without a version' do
+      expect(host.hab_pkg_dir_for('chef/chef-infra-client')).to eq(new_dir)
+    end
+
+    it "returns the newest release overall for version 'latest'" do
+      expect(host.hab_pkg_dir_for('chef/chef-infra-client', 'latest')).to eq(new_dir)
+    end
+
+    it 'returns the newest release of exactly the requested version' do
+      expect(host.hab_pkg_dir_for('chef/chef-infra-client', '19.3.15')).to eq(new_dir)
+    end
+
+    it 'resolves a pinned older version rather than the newer release on disk' do
+      expect(host.hab_pkg_dir_for('chef/chef-infra-client', '19.2.12')).to eq(old_dir)
+    end
+
+    it 'does not treat a version prefix as a match' do
+      expect(host.hab_pkg_dir_for('chef/chef-infra-client', '19.3.1')).to be_nil
+    end
+
+    it 'returns nil when the version is not installed or nothing is' do
+      expect(host.hab_pkg_dir_for('chef/chef-infra-client', '18.0.0')).to be_nil
+      allow(host).to receive(:hab_pkg_dirs).with('chef/chef-infra-client').and_return([])
+      expect(host.hab_pkg_dir_for('chef/chef-infra-client')).to be_nil
+      expect(host.hab_pkg_dir_for('chef/chef-infra-client', '19.3.15')).to be_nil
+    end
+  end
+
   describe '#windows_machine_env' do
     let(:load_dir) { Dir.mktmpdir('win32-stub') }
 
