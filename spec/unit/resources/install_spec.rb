@@ -429,6 +429,11 @@ describe 'chef_client_updater_enterprise_install' do
         allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:current_installed_version).and_return(nil)
       end
 
+      it 'never queries the native package version at compile time' do
+        expect_any_instance_of(ChefClientUpdaterEnterprise::Helpers).not_to receive(:current_native_version)
+        mac_install(latest_url)
+      end
+
       it 'skips dmg_package when the pinned release is already present with an IDENT' do
         stub_hab_dirs([release])
         pkg = mac_install(dmg_url, version: '19.4.61').find_resource(:dmg_package, 'chef-ice-19.4.61')
@@ -898,6 +903,11 @@ describe 'chef_client_updater_enterprise_install' do
       pkg = run.find_resource(:windows_package, 'chef-ice')
       expect(pkg.source).to end_with('chef-ice-19.4.61.msi')
       expect(pkg.installer_type).to eq(:msi)
+    end
+
+    it 'never queries the native package version at compile time' do
+      expect_any_instance_of(ChefClientUpdaterEnterprise::Helpers).not_to receive(:current_native_version)
+      windows_install
     end
 
     it 'declares no /tmp/chef_env cleanup on Windows' do

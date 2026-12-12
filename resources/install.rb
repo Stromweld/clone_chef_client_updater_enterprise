@@ -279,8 +279,6 @@ action :install do
     version && hab_pkg_dirs(hab_pkg).any? { |d| hab_dir_version(d) == version }
   end
 
-  installed_version = current_native_version(new_resource.product_name)
-  pkg_action = installed_version.nil? ? :install : :upgrade
   reconverge = 'chef_client_updater_enterprise_scheduler_reconvergence[default]'
 
   if windows?
@@ -400,10 +398,12 @@ action :install do
         notifies :reconverge, reconverge, :delayed
       end
     elsif platform_family?('debian')
+      # :upgrade when the native package is already registered, else :install.
+      deb_action = current_native_version(new_resource.product_name).nil? ? :install : :upgrade
       deb_pkg = dpkg_package new_resource.product_name do
         source pkg_path
         version pkg_version if pkg_version
-        action pkg_action
+        action deb_action
         not_if { already_current.call }
         notifies :create, chef_env, :before
         notifies :delete, chef_env, :delayed
@@ -428,10 +428,11 @@ action :install do
       # rpm_package works on every rpm platform family (dnf/yum/zypper alike) from a
       # local file. chef-ice's %preun only acts on a full erase, so an upgrade
       # leaves the previous version's /hab/pkgs directory in place.
+      rpm_action = current_native_version(new_resource.product_name).nil? ? :install : :upgrade
       rpm_pkg = rpm_package new_resource.product_name do
         source pkg_path
         version pkg_version if pkg_version
-        action pkg_action
+        action rpm_action
         not_if { already_current.call }
         notifies :create, chef_env, :before
         notifies :delete, chef_env, :delayed
