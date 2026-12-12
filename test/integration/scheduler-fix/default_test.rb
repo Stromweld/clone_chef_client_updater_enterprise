@@ -60,14 +60,16 @@ if os.linux?
     it { should exist }
     its('content') { should match(versioned_path_regex) } if expected_version
     its('content') { should_not match(%r{/opt/chef/}) }
-    its('content') { should_not match(%r{/bin/chef-client}) }
+    # Reject only the standalone launcher; the versioned Habitat path legitimately ends in /bin/chef-client.
+    its('content') { should_not match(%r{(?<![\w./-])/(?:usr/)?bin/chef-client\b}) }
   end
 
   describe file('/etc/systemd/system/chef-client.service') do
     it { should exist }
     its('content') { should match(versioned_path_regex) } if expected_version
     its('content') { should_not match(%r{/opt/chef/}) }
-    its('content') { should_not match(%r{/bin/chef-client}) }
+    # Reject only the standalone launcher; the versioned Habitat path legitimately ends in /bin/chef-client.
+    its('content') { should_not match(%r{(?<![\w./-])/(?:usr/)?bin/chef-client\b}) }
   end
 
   # chef_client_systemd_timer declares a .timer alongside the .service; without
