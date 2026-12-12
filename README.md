@@ -97,9 +97,11 @@ ARM64 Ubuntu and AlmaLinux containers on a native ARM64 runner. The proxy jobs r
 `ubuntu-latest`, `macos-latest`, and `windows-latest`, installing omnibus Chef 18 before converging
 to exercise migration; the Ubuntu job runs Test Kitchen from Habitat and converges the runner itself
 over SSH, because Chef Workstation conflicts with chef-ice. Every platform runs the same six suites.
-The `multi-version` suite installs chef-ice 19.3.15 (macOS has no older DMG and relies on the
-runner's Workstation release), upgrades to the latest stable and checks that cleanup removed the
-old release unless another installed Habitat package depends on it.
+The `multi-version` suite starts from the Habitat package `chef/chef-infra-client/19.4.46` (installed
+by the workflow with `HAB_AUTH_TOKEN` before Kitchen runs), upgrades to the latest stable and
+checks that cleanup removed the old release unless another installed Habitat package (the runner's
+Chef Workstation on macOS and Windows) depends on it. It tests a Habitat release transition, not a
+native package-to-package upgrade.
 
 The Windows matrix includes `windows-11-arm`, excluded until native stable ARM64 builds of
 chef-ice, Chef Workstation, and omnibus Chef 18 are available. Remove the matrix exclusion to

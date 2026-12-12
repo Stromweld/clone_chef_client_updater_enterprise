@@ -2,14 +2,14 @@
 #
 # InSpec Integration Test:: multi-version
 #
-# Verifies the side-by-side upgrade driven by the `multi_version` recipe: an older
-# pinned chef-ice baseline is installed first (not on macOS, which publishes no
-# older DMG), the releases on disk are recorded in a marker file, then an UNPINNED
-# `latest` is installed, binlinks are pointed at the newest release and cleanup
-# keeps only that one. A release another installed Habitat package depends on (for
-# example the runner's Chef Workstation) must be SKIPPED by cleanup, so the
-# verifier derives from the DEPS/TDEPS files which recorded releases must be gone
-# and which must remain, instead of assuming a fixed answer.
+# Verifies the side-by-side upgrade driven by the `multi_version` recipe: the Habitat package
+# chef/chef-infra-client/<baseline> is installed by the CI workflow before Kitchen runs, the
+# releases on disk are recorded in a marker file, then an UNPINNED `latest` is installed,
+# binlinks are pointed at the newest release and cleanup keeps only that one. A release another
+# installed Habitat package depends on (the runner's Chef Workstation on macOS and Windows)
+# must be SKIPPED by cleanup, so the verifier derives from the DEPS/TDEPS files which recorded
+# releases must be gone and which must remain, and additionally pins the expected outcome per
+# platform so a wrong derivation cannot hide a regression.
 #
 # The second install is deliberately unpinned, so the version that must survive
 # cleanup changes whenever a newer chef-ice is promoted to stable. Rather than
@@ -103,21 +103,37 @@ recorded = file(marker).content.to_s.lines.filter_map { |l| l.strip.delete_prefi
 final_idents = expected_version ? current_idents.select { |i| i.split('/')[2] == expected_version } : []
 older = recorded.reject { |i| i.split('/')[2] == expected_version }
 
-if baseline && !os.darwin?
+if baseline
   describe 'recorded releases before the upgrade' do
     subject { recorded.map { |i| i.split('/')[2] } }
     it { should include(baseline) }
   end
 end
 
-if os.darwin? && older.empty?
-  describe 'older release kept side by side on macOS' do
-    skip 'no older chef-infra-client release was present before the upgrade (macOS publishes no DMG older than 19.4.46.1 and no Workstation release was found)'
-  end
-else
-  describe 'releases that existed before the upgrade' do
-    subject { older }
+describe 'releases that existed before the upgrade' do
+  subject { older }
+  it { should_not be_empty }
+end
+
+# Per-platform truth for the baseline release. The macOS and Windows runners have Chef Workstation
+# installed, which depends on a chef-infra-client 19.4.46 release, so cleanup must keep it there.
+# Linux targets (Dokken containers and the real Ubuntu runner) have nothing depending on it, so
+# cleanup must remove it. `expected_baseline_kept` overrides the default for a target that differs.
+expected_kept = input('expected_baseline_kept', value: os.windows? || os.darwin?)
+baseline_idents = older.select { |i| i.split('/')[2] == baseline }
+if baseline
+  describe 'baseline release recorded before the upgrade' do
+    subject { baseline_idents }
     it { should_not be_empty }
+  end
+
+  baseline_idents.each do |ident|
+    describe "dependents of #{ident}" do
+      subject { dependents_of.call(ident).empty? }
+      it(expected_kept ? 'are present, so cleanup must keep the release' : 'are absent, so cleanup must remove the release') do
+        should eq(!expected_kept)
+      end
+    end
   end
 end
 

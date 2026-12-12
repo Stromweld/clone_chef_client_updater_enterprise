@@ -660,30 +660,44 @@ so the key stays out of input/log output; any failure returns nil and degrades t
 rather than a spurious failure. An explicit `expected_chef_ice_version` input still wins, for
 airgapped runs. `kitchen.yml` shares the pinned baseline between the recipe and verifier.
 
-**The baseline is 19.3.15, not 19.4.46.** A real side-by-side needs an older chef-ice that can
-actually be installed. Verified live: the Commercial Download API resolves `v=19.4.46` to
-19.4.46.1 on every platform (no separate 19.4.46 package exists), and the `chef/*` Habitat packages
-(`hab pkg install chef/chef-infra-client/19.4.46`) return 401 without a Builder token, which the repo
-does not have. 19.3.15 is the newest exact release below the 19.4.46.1 floor; as a pre-fix release it
-is used only as the upgrade source. A 19.3.15 deb followed by 19.4.46.1 leaves both release
-directories (`19.3.15/<rel>` and `19.4.46.1/<rel>`; the version directory is literally `19.4.46.1`).
-macOS publishes no DMG older than 19.4.46.1, so the recipe skips the baseline there and relies on the
-release the runner's Chef Workstation keeps under `/opt/hab`.
+**The baseline is the Habitat package `chef/chef-infra-client/19.4.46`, installed by the CI workflow
+before Kitchen runs.** The Commercial Download API resolves `v=19.4.46` to 19.4.46.1 on every
+platform (no separate 19.4.46 package exists), but Habitat Builder holds the real 19.4.46 in
+`stable` (also `current`/`unstable`) for x86_64-linux (`20261016171510`), aarch64-linux
+(`20261016172003`), x86_64-windows (`20261016182430`) and aarch64-darwin (`20261016175143`). Every
+`chef/*` Habitat package, and even `chef/hab` through the official install script, returns 401
+without a Builder token, so the repository secret `HAB_AUTH_TOKEN` is required. This tests a
+**Habitat release transition, not a native package-to-package upgrade**: the baseline never went
+through a native installer, and 19.4.46.1's native installer finds an existing Habitat client and
+keeps it side by side.
 
-On Linux the baseline is seeded by the test recipe, not the cookbook: the 19.3.15 rpm/deb installers
-ignore `/tmp/chef_env`, wait on the running omnibus chef-client, and cannot leave a mounted `/opt/chef`
-alone (Dokken), so the package is unpacked without its scripts (`dpkg --unpack`, `rpm -U --noscripts`)
-and `migrate-ice apply airgap --preserve-omnibus --fstab ignore` is run directly. migrate-ice finds an
-existing install by running `chef-client --version` from `PATH` and then REQUIRES `--fresh-install` when
-it finds none (it otherwise exits 0 and extracts nothing) and rejects it when it finds one; the recipe
-mirrors that probe. Windows installs the baseline through the cookbook's own MSI path. The Windows
-second-run idempotency step skips `multi-version` like Linux does, since the recipe installs the older
-baseline again on every converge; macOS keeps it because it installs no baseline and the marker is
-written once.
+Token rules (do not relax): `HAB_AUTH_TOKEN` is set only through a step-level `env:` on the steps
+that fetch Habitat packages. It never appears in `run:` text, `set -x` output, Kitchen config or
+attributes, test recipes, the Dokken container, artifacts, or the converge target's environment;
+`sudo` gets it through `--preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE`, never `-E`. The test recipe does
+not install the baseline and never receives the token; it only fails when the baseline is missing
+from the disk BEFORE the 19.4.46.1 install (the marker block runs first). When the secret is empty
+(fork pull requests) the steps print a `::notice::`, unset the variable and try anonymously.
+
+Per target:
+
+- **Dokken (Linux containers):** the runner installs the Habitat CLI, `hab pkg download`s the
+  baseline into a directory, and copies the artifacts and a static `hab` into the container, where
+  `hab pkg install --offline --ignore-install-hook <exact ident>` installs it. The package's install
+  hook fetches `core/busybox-static` from Builder, which would need the token in the container, and
+  `--offline` still resolves a fuzzy ident over the network, hence the exact ident and the skipped hook.
+  The borrowed `hab` is removed afterwards. Nothing depends on the baseline, so cleanup removes it.
+- **Ubuntu real runner:** `hab pkg install` runs on the runner. Cleanup removes the baseline.
+- **macOS and Windows:** the runner's Chef Workstation (Habitat `chef/chef-workstation` 26.2.0) already
+  depends on `chef/chef-infra-client/19.4.46/<same release as the stable baseline>`, so the
+  workflow's `hab pkg install` reports `0 new packages` and cleanup must SKIP it with the dependents
+  warning. The verifier pins this per platform (`expected_baseline_kept`, default true on
+  macOS/Windows and false on Linux) in addition to deriving it from `DEPS`/`TDEPS`; do not weaken
+  either. The Windows second-run idempotency step still skips `multi-version`.
 
 The recipe writes a marker (`/tmp/chef-ice-multi-version-releases.txt`, `C:/chef-ice-multi-version-releases.txt`)
 listing the release idents on disk after step 1. The verifier asserts the marker exists, names the
-baseline version (not macOS), then for each recorded older release derives from `DEPS`/`TDEPS`
+baseline version (on every platform), then for each recorded older release derives from `DEPS`/`TDEPS`
 whether it must be gone (no dependents) or still present (another package depends on it, so cleanup
 skipped it), and that the retained set equals the newest release plus those skipped ones. Do not
 weaken this to a version-count check: it passes vacuously when the baseline was never installed.

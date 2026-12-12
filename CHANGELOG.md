@@ -20,8 +20,10 @@ This file is used to list changes made in each version of the chef_client_update
   with an ephemeral key, instead of Kitchen in a container
 - CI: `CHEF_LICENSE_KEY` and `HAB_AUTH_TOKEN` are read from repository secrets; the token is scoped to
   the steps that fetch Habitat packages
-- CI: `multi-version` upgrades from chef-ice 19.3.15 to the latest stable (19.4.46 is not published
-  separately) and verifies each transition, including releases cleanup must skip
+- CI: `multi-version` upgrades from the Habitat package `chef/chef-infra-client/19.4.46` (seeded by the
+  workflow before Kitchen runs; a Habitat release transition, not a native package upgrade) to the
+  latest stable and verifies each transition. Cleanup must remove the baseline where nothing depends
+  on it (Linux) and keep it with a warning where the runner's Chef Workstation does (macOS, Windows)
 - install: hand chef-ice (releases 19.4.46.1 and newer) to the native installer (`rpm_package`,
   `dpkg_package`, `dmg_package`, `windows_package`), which runs migrate-ice itself
 - install: pass installer settings via `/tmp/chef_env` (Linux/macOS) or MSI properties (Windows);

@@ -47,6 +47,64 @@ jobs:
           license: ${{ secrets.CHEF_LICENSE_KEY }}
           chefDownloadUrl: chefdownload-commercial.chef.io
           project: chef-workstation-enterprise
+      - name: Create the Kitchen instance (multi-version baseline target)
+        if: matrix.suite == 'multi-version'
+        run: |
+          kitchen create ${{ matrix.suite }}-${{ matrix.os }}
+      - name: Install the Habitat CLI on the runner (multi-version baseline)
+        # The installer fetches chef/hab from Habitat Builder, which needs the token.
+        if: matrix.suite == 'multi-version'
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); Habitat Builder will likely refuse chef/hab"
+            unset HAB_AUTH_TOKEN
+          fi
+          curl -fsSL https://raw.githubusercontent.com/habitat-sh/habitat/main/components/hab/install.sh |
+            sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE bash
+          hab --version
+      - name: Download the multi-version baseline from Habitat Builder
+        # The only step of this job that sees HAB_AUTH_TOKEN. It only downloads: the
+        # package and its dependencies land in a directory that the next step copies
+        # into the container, so the token never reaches the Kitchen target.
+        if: matrix.suite == 'multi-version'
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); downloading the public Habitat packages anonymously"
+            unset HAB_AUTH_TOKEN
+          fi
+          target="$(uname -m)-linux"
+          hab pkg download chef/chef-infra-client/19.4.46 --channel stable --target "$target" \
+            --download-directory "${RUNNER_TEMP}/hab-baseline" --verify
+          ls "${RUNNER_TEMP}/hab-baseline/artifacts" | grep -E '^chef-chef-infra-client-19\.4\.46-'
+      - name: Install the multi-version baseline into the container
+        if: matrix.suite == 'multi-version'
+        run: |
+          set -euo pipefail
+          instance="${{ matrix.suite }}-${{ matrix.os }}"
+          container="$(docker ps --format '{{.Names}}' | grep -m1 "${instance}$")"
+          test -n "$container" || { echo "::error::Dokken container not found for $instance"; exit 1; }
+          # The static hab binary is borrowed from the runner only for this step and removed
+          # afterwards; the offline install reads the artifacts downloaded above.
+          docker exec "$container" mkdir -p /hab/cache /tmp/hab-baseline
+          docker cp "${RUNNER_TEMP}/hab-baseline/artifacts" "$container:/hab/cache/artifacts"
+          docker cp "${RUNNER_TEMP}/hab-baseline/keys" "$container:/hab/cache/keys"
+          docker cp -L "$(command -v hab)" "$container:/usr/local/bin/hab"
+          # The package's install hook installs core/busybox-static from Builder, which would need
+          # the token inside the container, so the hook is skipped (the baseline only has to exist
+          # on disk) and the exact release that was downloaded is installed from the cache.
+          artifact="$(ls "${RUNNER_TEMP}/hab-baseline/artifacts" | grep -E '^chef-chef-infra-client-19\.4\.46-[0-9]+-')"
+          ident="$(echo "$artifact" | sed -E 's|^chef-chef-infra-client-([0-9.]+)-([0-9]+)-.*|chef/chef-infra-client/\1/\2|')"
+          echo "Installing $ident"
+          docker exec -e HAB_LICENSE=accept-no-persist "$container" \
+            /usr/local/bin/hab pkg install --offline --ignore-install-hook "$ident"
+          docker exec "$container" rm -rf /usr/local/bin/hab /tmp/hab-baseline
+          docker exec "$container" sh -c 'ls -d /hab/pkgs/chef/chef-infra-client/19.4.46/*/ && test -f /hab/pkgs/chef/chef-infra-client/19.4.46/*/IDENT'
       - name: Kitchen Converge
         run: |
           kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
@@ -184,6 +242,19 @@ jobs:
             echo "$gems" | grep -q "^$gem " || { echo "::error::$gem is missing from chef/chef-test-kitchen-enterprise"; exit 1; }
           done
           kitchen list
+      - name: Install the multi-version baseline (Habitat)
+        if: matrix.suite == 'multi-version'
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); installing the public Habitat package anonymously"
+            unset HAB_AUTH_TOKEN
+          fi
+          sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE \
+            hab pkg install --channel stable chef/chef-infra-client/19.4.46
+          ls -d /hab/pkgs/chef/chef-infra-client/19.4.46/*/IDENT
       - name: Kitchen Converge
         run: |
           kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
@@ -257,6 +328,25 @@ jobs:
           sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
           for _ in $(seq 1 30); do nc -z localhost 22 && break; sleep 1; done
           nc -z localhost 22 || { echo "::error::sshd is not listening on port 22"; exit 1; }
+      - name: Install the multi-version baseline (Habitat)
+        # The runner's Chef Workstation already depends on a chef-infra-client 19.4.46
+        # release. When Builder's stable 19.4.46 is that same release this is a no-op, and
+        # cleanup must then keep it; the verifier asserts either outcome from the DEPS files.
+        if: matrix.suite == 'multi-version'
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); installing the public Habitat package anonymously"
+            unset HAB_AUTH_TOKEN
+          fi
+          hab=/usr/local/bin/hab
+          [ -x "$hab" ] || hab=/opt/hab/bin/hab
+          ls -d /opt/hab/pkgs/chef/chef-infra-client/*/* || true
+          sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE "$hab" pkg install --channel stable chef/chef-infra-client/19.4.46
+          ls -d /opt/hab/pkgs/chef/chef-infra-client/19.4.46/*/IDENT
+          grep -lE '^chef/chef-infra-client/19\.4\.46/' /opt/hab/pkgs/*/*/*/*/DEPS /opt/hab/pkgs/*/*/*/*/TDEPS 2>/dev/null || true
       - name: Kitchen Converge
         run: |
           kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
@@ -371,6 +461,23 @@ jobs:
         run: |
           New-Item -Path "HKLM:\Software\Policies\Microsoft\Windows\Installer" -Force | Out-Null
           New-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows\Installer" -Name "Logging" -Value "voicewarmupx" -PropertyType String -Force | Out-Null
+      - name: Install the multi-version baseline (Habitat)
+        # See the macOS job: the runner's Chef Workstation may already depend on this release.
+        if: matrix.suite == 'multi-version'
+        shell: pwsh
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "C:\hab\bin;$env:PATH"
+          if (-not $env:HAB_AUTH_TOKEN) {
+            Write-Host '::notice::HAB_AUTH_TOKEN is empty (fork pull request); installing the public Habitat package anonymously'
+            Remove-Item Env:HAB_AUTH_TOKEN -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem C:\hab\pkgs\chef\chef-infra-client\*\* -Directory | ForEach-Object { $_.FullName }
+          hab pkg install --channel stable chef/chef-infra-client/19.4.46
+          if ($LASTEXITCODE -ne 0) { throw "hab pkg install failed with exit code $LASTEXITCODE" }
+          Get-ChildItem C:\hab\pkgs\chef\chef-infra-client\19.4.46\*\IDENT | ForEach-Object { $_.FullName }
       - name: Kitchen Converge
         run: |
           $env:PATH = "C:\hab\bin;$env:PATH"
