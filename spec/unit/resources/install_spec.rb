@@ -337,6 +337,40 @@ describe 'chef_client_updater_enterprise_install' do
       expect(run.find_resource(:rpm_package, 'chef-ice').options).to be_nil
     end
 
+    # The native package manager decides the action: :install when chef-ice is not
+    # registered, :upgrade when it is (a plain :install would no-op on a registered
+    # package with a different version).
+    context 'native package action' do
+      let(:rpm_url) { 'https://example.invalid/chef-ice-19.4.61-1.x86_64.rpm' }
+
+      def native_version(value)
+        allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+          .to receive(:current_native_version).with('chef-ice').and_return(value)
+      end
+
+      it 'installs the .deb when chef-ice is not registered with dpkg' do
+        native_version(nil)
+        expect(deb_run.find_resource(:dpkg_package, 'chef-ice').action).to eq([:install])
+      end
+
+      it 'upgrades the .deb when chef-ice is already registered with dpkg' do
+        native_version('19.4.46.1')
+        expect(deb_run.find_resource(:dpkg_package, 'chef-ice').action).to eq([:upgrade])
+      end
+
+      it 'installs the .rpm when chef-ice is not registered with rpm' do
+        native_version(nil)
+        run = linux_install('almalinux', '9', rpm_url)
+        expect(run.find_resource(:rpm_package, 'chef-ice').action).to eq([:install])
+      end
+
+      it 'upgrades the .rpm when chef-ice is already registered with rpm' do
+        native_version('19.4.46.1')
+        run = linux_install('almalinux', '9', rpm_url)
+        expect(run.find_resource(:rpm_package, 'chef-ice').action).to eq([:upgrade])
+      end
+    end
+
     it 'installs the macOS .dmg with dmg_package as a pkg from the versioned volume' do
       run = converge_resource(platform: 'mac_os_x', version: '12') do
         node.automatic['kernel']['machine'] = 'arm64'
