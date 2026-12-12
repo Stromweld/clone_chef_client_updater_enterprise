@@ -95,9 +95,11 @@ KITCHEN_LOCAL_YAML=kitchen.ec2.yml CHEF_LICENSE_KEY=<your-license-key> kitchen c
 GitHub Actions (`.github/workflows/integration.yml`) runs Dokken suites on x86_64 Linux and
 ARM64 Ubuntu and AlmaLinux containers on a native ARM64 runner. The proxy jobs run on
 `ubuntu-latest`, `macos-latest`, and `windows-latest`, installing omnibus Chef 18 before converging
-to exercise migration. The `multi-version` suite runs on Dokken, where cleanup does not touch
-the runner's Workstation dependencies. It checks the latest stable install and skips the
-side-by-side upgrade until stable advances beyond the pinned baseline.
+to exercise migration; the Ubuntu job runs Kitchen from a container and converges the runner itself
+over SSH, because Chef Workstation conflicts with chef-ice. Every platform runs the same six suites.
+The `multi-version` suite installs chef-ice 19.3.15 (macOS has no older DMG and relies on the
+runner's Workstation release), upgrades to the latest stable and checks that cleanup removed the
+old release unless another installed Habitat package depends on it.
 
 The Windows matrix includes `windows-11-arm`, excluded until native stable ARM64 builds of
 chef-ice, Chef Workstation, and omnibus Chef 18 are available. Remove the matrix exclusion to

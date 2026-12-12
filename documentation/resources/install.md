@@ -123,6 +123,11 @@ omnibus install is kept when `preserve_omnibus` is `true`.
   read-only) and binlinks into `/usr/local/bin`. For a direct `download_url` with `version 'latest'`,
   the resource temporarily mounts the DMG read-only and expands the package metadata to find its
   version before installing; it does not expand or install the payload during this check.
+
+  The lookup is lazy: it runs at converge time, after the download and only when `download_url`
+  is used with `version 'latest'`. The version comes from the package's `PackageInfo`
+  (`io.chef.chef-ice.core`), never from the URL's file name. Once that release is installed under
+  `/opt/hab/pkgs`, a steady-state converge reports no change, including no `dmg_package` update.
 - **Windows:** `windows_package` (`installer_type :msi`, `timeout 1800`, since installs take 7-13
   minutes). All chef-ice MSIs share one `UpgradeCode`, so the new MSI replaces the old one in Programs
   and Features; the old Habitat release stays under `<root>\hab\pkgs` until `cleanup` removes it.

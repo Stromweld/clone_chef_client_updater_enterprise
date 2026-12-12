@@ -4,6 +4,20 @@ This file is used to list changes made in each version of the chef_client_update
 
 ## Unreleased
 
+- binlinks: the Linux binlink directory is `/bin` (was `/usr/bin`); `chef_client_binlink_path` and
+  the scheduler resources follow it
+- install: new `windows_target_dir` property (shared by every resource) and `FS_ROOT` handling pick
+  the Windows drive root for `TARGETDIR`, package lookups and scheduler paths
+- cleanup: skip, with a warning naming the dependents, any Habitat release another installed package
+  depends on (detected from `DEPS`/`TDEPS`) instead of failing on `hab pkg uninstall`
+- helpers: redact the license key from Commercial Download API SSL errors (also URL-encoded)
+- install: macOS `download_url` + `version 'latest'` no longer reports an update every converge, and
+  `/usr/local/bin` is created before linking `hab` there
+- CI: macOS runs the same six suites as Linux and Windows; the macOS second run and `remove-omnibus`
+  hook export `SSL_CERT_FILE` as a workaround for a chef-ice macOS DMG packaging bug (CA path)
+- CI: the Ubuntu job converges the real runner from a Kitchen container using an ephemeral SSH key
+- CI: `multi-version` upgrades from chef-ice 19.3.15 to the latest stable (19.4.46 is not published
+  separately) and verifies each transition, including releases cleanup must skip
 - install: hand chef-ice (releases 19.4.46.1 and newer) to the native installer (`rpm_package`,
   `dpkg_package`, `dmg_package`, `windows_package`), which runs migrate-ice itself
 - install: pass installer settings via `/tmp/chef_env` (Linux/macOS) or MSI properties (Windows);
