@@ -233,4 +233,68 @@ describe 'chef_client_updater_enterprise_cleanup' do
       end
     end
   end
+
+  # Retention follows version-then-release order (hab pkg list order): the release kept
+  # with keep_versions 1 is the highest VERSION, even when an older version was built
+  # later. Real tree, inverted timestamps.
+  context 'an older version has a newer release timestamp than the highest version' do
+    let(:tmp) { Dir.mktmpdir('hab-pkgs') }
+    let(:pkgs) { File.join(tmp, 'pkgs') }
+    let(:rebuilt_ident) { 'chef/chef-infra-client/19.4.46/20261220000000' }
+    let(:highest_ident) { 'chef/chef-infra-client/19.4.46.1/20261210084600' }
+    let(:oldest_ident) { 'chef/chef-infra-client/19.4.45/20261001000000' }
+
+    def make_pkg(ident, files = {})
+      dir = File.join(pkgs, ident)
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, 'IDENT'), "#{ident}\n")
+      files.each { |name, content| File.write(File.join(dir, name), content) }
+    end
+
+    before do
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:hab_pkg_root) { |_, pkg| File.join(pkgs, pkg) }
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:hab_binary).and_return('/hab/bin/hab')
+      stub_running_ident('/opt/chef/embedded/lib/ruby/gems/3.1.0/gems/chef-19.0.0')
+      [rebuilt_ident, highest_ident, oldest_ident].each { |ident| make_pkg(ident) }
+    end
+
+    after { FileUtils.remove_entry(tmp) }
+
+    let(:chef_run) do
+      converge_resource do
+        chef_client_updater_enterprise_cleanup 'trim' do
+          keep_versions 1
+        end
+      end
+    end
+
+    it 'keeps the highest version and removes the older ones, including the newer-timestamped rebuild' do
+      expect(removed_idents(chef_run)).to contain_exactly(rebuilt_ident, oldest_ident)
+    end
+
+    it 'keeps the two highest versions with keep_versions 2' do
+      run = converge_resource do
+        chef_client_updater_enterprise_cleanup 'trim' do
+          keep_versions 2
+        end
+      end
+      expect(removed_idents(run)).to contain_exactly(oldest_ident)
+    end
+
+    context 'when the running chef-client is the older rebuilt release' do
+      before { stub_running_ident("/hab/pkgs/#{rebuilt_ident}/lib/ruby/gems/3.1.0/gems/chef-19.4.46") }
+
+      it 'never removes the running release' do
+        expect(removed_idents(chef_run)).to contain_exactly(oldest_ident)
+      end
+    end
+
+    context 'when another installed package depends on the older rebuilt release' do
+      before { make_pkg('chef/chef-workstation/25.1.1/20261016200000', 'TDEPS' => "#{rebuilt_ident}\n") }
+
+      it 'skips that release and still removes the rest' do
+        expect(removed_idents(chef_run)).to contain_exactly(oldest_ident)
+      end
+    end
+  end
 end

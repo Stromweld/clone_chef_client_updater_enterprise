@@ -191,6 +191,27 @@ describe 'chef_client_updater_enterprise_install' do
       expect(run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default')).to_not be_nil
     end
 
+    # Release order is version first, then release timestamp (hab pkg list order). A
+    # rebuild of 19.4.46 made after 19.4.46.1 has the newest timestamp but is still
+    # the OLDER version, so it must not count as the newest release.
+    context 'when an older version has a newer release timestamp than a higher version' do
+      let(:inverted) { { '19.4.46/20261220000000' => :regular, '19.4.46.1/20261210084600' => :regular } }
+
+      it 'returns early for the pin that is the highest version' do
+        stub_releases(inverted, native: '19.4.46.1')
+        run = install_run('19.4.46.1')
+        expect(reached_install_path?(run)).to be false
+        expect(names(run)).to include(env_stale)
+      end
+
+      it 'does not return early for the older pin, so a rollback still repoints' do
+        stub_releases(inverted, native: '19.4.46.1')
+        run = install_run('19.4.46')
+        expect(reached_install_path?(run)).to be true
+        expect(run.find_resource(:chef_client_updater_enterprise_scheduler_reconvergence, 'default')).to_not be_nil
+      end
+    end
+
     it 'does not return early when the pinned release has no IDENT' do
       stub_releases({ '19.4.61/20260601120000' => :missing }, native: '19.4.61')
       run = install_run('19.4.61')

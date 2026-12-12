@@ -615,7 +615,7 @@ describe ChefClientUpdaterEnterprise::Helpers do
       expect(host.hab_pkg_dirs('chef/chef-infra-client')).to eq([])
     end
 
-    it 'sorts installed version/release directories oldest-first by basename' do
+    it 'sorts installed version/release directories oldest-first' do
       root = '/hab/pkgs/chef/chef-infra-client'
       allow(::File).to receive(:directory?).and_call_original
       allow(::File).to receive(:directory?).with(root).and_return(true)
@@ -629,6 +629,117 @@ describe ChefClientUpdaterEnterprise::Helpers do
       expect(host.hab_pkg_dirs('chef/chef-infra-client')).to eq(
         ["#{root}/19.2.12/20260101090000", "#{root}/19.3.15/20260601120000"]
       )
+    end
+  end
+
+  # Release order is VERSION first, then release, matching `hab pkg list`
+  # (habitat_core's PackageIdent::by_parts_cmp / version_sort). Fixtures are real
+  # directory trees so the whole path through hab_pkg_dirs is exercised, and every
+  # case where version order and release-timestamp order disagree uses a timestamp
+  # that would put the wrong release last under timestamp-only sorting.
+  describe '#hab_pkg_dirs ordering' do
+    let(:pkg) { 'chef/chef-infra-client' }
+    let(:tmp) { Dir.mktmpdir('hab-order') }
+
+    before { allow(host).to receive(:hab_pkg_root).with(pkg).and_return(tmp) }
+
+    after { FileUtils.remove_entry(tmp) }
+
+    # Creates VERSION/RELEASE dirs (with a regular IDENT) and returns the listing as
+    # 'VERSION/RELEASE' strings, so assertions read as idents rather than temp paths.
+    def listing(*keys)
+      keys.each do |key|
+        FileUtils.mkdir_p(File.join(tmp, key))
+        File.write(File.join(tmp, key, 'IDENT'), "#{pkg}/#{key}\n")
+      end
+      host.hab_pkg_dirs(pkg).map { |d| d.delete_prefix("#{tmp}/") }
+    end
+
+    it 'puts the higher version last even when a lower version has a newer release timestamp' do
+      expect(listing('19.4.46/20261220000000', '19.4.46.1/20261210084600'))
+        .to eq(['19.4.46/20261220000000', '19.4.46.1/20261210084600'])
+    end
+
+    it 'is independent of directory enumeration order' do
+      allow(::Dir).to receive(:glob).and_wrap_original { |m, *args| m.call(*args).reverse }
+      expect(listing('19.4.46/20261220000000', '19.4.46.1/20261210084600', '19.4.45/20261001000000'))
+        .to eq(['19.4.45/20261001000000', '19.4.46/20261220000000', '19.4.46.1/20261210084600'])
+    end
+
+    it 'compares version segments numerically, not as text' do
+      expect(listing('19.4.9/20261201000000', '19.10.0/20260101000000', '19.4.10/20260601000000'))
+        .to eq(['19.4.9/20261201000000', '19.4.10/20260601000000', '19.10.0/20260101000000'])
+    end
+
+    it 'orders a 3-segment version below the same version with a 4th segment' do
+      expect(listing('19.4.46.1/20260101000000', '19.4.46/20261231000000'))
+        .to eq(['19.4.46/20261231000000', '19.4.46.1/20260101000000'])
+    end
+
+    it 'treats missing trailing segments as zero and falls back to the release' do
+      expect(listing('19.4.46.0/20260101000000', '19.4.46/20260201000000'))
+        .to eq(['19.4.46.0/20260101000000', '19.4.46/20260201000000'])
+    end
+
+    it 'breaks a tie within the same version by release' do
+      expect(listing('19.4.46.1/20261210085019', '19.4.46.1/20261101000000'))
+        .to eq(['19.4.46.1/20261101000000', '19.4.46.1/20261210085019'])
+    end
+
+    it 'ranks a prerelease extension below the plain version and orders extensions as text' do
+      expect(listing('1.0.0/20260101000000', '1.0.0-beta1/20260201000000', '1.0.0-alpha1000/20260301000000', '1.0.0-alpha2/20260401000000'))
+        .to eq(['1.0.0-alpha1000/20260301000000', '1.0.0-alpha2/20260401000000',
+                '1.0.0-beta1/20260201000000', '1.0.0/20260101000000'])
+    end
+
+    it 'compares the numeric part before the extension' do
+      expect(listing('3.2.0-rc.0/20260101000000', '2.1.1/20260201000000', '2.1.1-alpha2/20260301000000'))
+        .to eq(['2.1.1-alpha2/20260301000000', '2.1.1/20260201000000', '3.2.0-rc.0/20260101000000'])
+    end
+
+    it 'never raises on a malformed version directory and sorts it below every valid version' do
+      keys = ['garbage/20261231000000', '19..4/20261231000000', '-/20261231000000', '19.4.46/20260101000000',
+              '19.4.46.1/20260102000000']
+      result = nil
+      expect { result = listing(*keys) }.to_not raise_error
+      expect(result.last(2)).to eq(['19.4.46/20260101000000', '19.4.46.1/20260102000000'])
+      expect(result.first(3)).to contain_exactly('garbage/20261231000000', '19..4/20261231000000', '-/20261231000000')
+    end
+
+    it 'keeps a lone malformed directory rather than failing' do
+      expect(listing('garbage/20260101000000')).to eq(['garbage/20260101000000'])
+    end
+
+    it 'still lists only releases holding a regular IDENT' do
+      FileUtils.mkdir_p(File.join(tmp, '19.4.99/20261231000000'))
+      expect(listing('19.4.46.1/20260101000000')).to eq(['19.4.46.1/20260101000000'])
+    end
+  end
+
+  # The scheduler path: chef_client_hab_binary_path resolves through hab_pkg_dir_for,
+  # so it must follow the same version-then-release order. Real tree, inverted timestamps.
+  describe '#chef_client_hab_binary_path with inverted release timestamps' do
+    let(:pkg) { 'chef/chef-infra-client' }
+    let(:tmp) { Dir.mktmpdir('hab-sched') }
+
+    before do
+      allow(host).to receive(:hab_pkg_root).with(pkg).and_return(tmp)
+      ['19.4.46/20261220000000', '19.4.46/20261101000000', '19.4.46.1/20261210084600'].each do |key|
+        FileUtils.mkdir_p(File.join(tmp, key))
+        File.write(File.join(tmp, key, 'IDENT'), "#{pkg}/#{key}\n")
+      end
+    end
+
+    after { FileUtils.remove_entry(tmp) }
+
+    it "resolves 'latest' to the highest version, not the newest timestamp" do
+      expect(host.chef_client_hab_binary_path(pkg, 'latest')).to eq("#{tmp}/19.4.46.1/20261210084600/bin/chef-client")
+      expect(host.chef_client_hab_binary_path(pkg)).to eq("#{tmp}/19.4.46.1/20261210084600/bin/chef-client")
+    end
+
+    it 'resolves an explicit pin to the newest release of exactly that version' do
+      expect(host.chef_client_hab_binary_path(pkg, '19.4.46')).to eq("#{tmp}/19.4.46/20261220000000/bin/chef-client")
+      expect(host.chef_client_hab_binary_path(pkg, '19.4.46.1')).to eq("#{tmp}/19.4.46.1/20261210084600/bin/chef-client")
     end
   end
 

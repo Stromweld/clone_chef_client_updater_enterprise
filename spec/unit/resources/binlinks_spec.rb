@@ -174,6 +174,43 @@ describe 'chef_client_updater_enterprise_binlinks' do
     end
   end
 
+  # Release order is version first, then release timestamp. Real tree (not stubbed
+  # hab_pkg_dirs) so the shared comparator decides; the 19.4.46 directories carry
+  # NEWER timestamps than 19.4.46.1.
+  describe 'with an older version that has a newer release timestamp' do
+    let(:root) { File.join(tmp, 'pkgs', pkg) }
+    let(:ident_old_a) { "#{pkg}/19.4.46/20261101000000" }
+    let(:ident_old_b) { "#{pkg}/19.4.46/20261220000000" }
+    let(:ident_new) { "#{pkg}/19.4.46.1/20261210084600" }
+
+    before do
+      [ident_old_a, ident_old_b, ident_new].each do |ident|
+        dir = File.join(tmp, 'pkgs', ident)
+        FileUtils.mkdir_p(dir)
+        File.write(File.join(dir, 'IDENT'), "#{ident}\n")
+      end
+      helpers = ChefClientUpdaterEnterprise::Helpers
+      allow_any_instance_of(helpers).to receive(:hab_pkg_root) { |_, name| File.join(tmp, 'pkgs', name) }
+      allow_any_instance_of(helpers).to receive(:hab_binary).and_return('/hab/bin/hab')
+      allow_any_instance_of(helpers).to receive(:chef_client_binlink_path).and_return(link)
+    end
+
+    it "links the highest version for 'latest'" do
+      expect(execute_for(binlinks_run('ubuntu', '22.04')).command)
+        .to eq("/hab/bin/hab pkg binlink --force #{ident_new} chef-client")
+    end
+
+    it 'links the newest release of exactly the pinned older version' do
+      expect(execute_for(binlinks_run('ubuntu', '22.04', version: '19.4.46')).command)
+        .to eq("/hab/bin/hab pkg binlink --force #{ident_old_b} chef-client")
+    end
+
+    it 'treats a link into the highest version as current for latest' do
+      File.symlink(File.join(tmp, 'pkgs', ident_new, 'bin/chef-client'), link)
+      expect(execute_for(binlinks_run('ubuntu', '22.04')).should_skip?(:run)).to be_truthy
+    end
+  end
+
   describe 'on Windows' do
     let(:root) { 'C:/hab/pkgs/chef/chef-infra-client' }
     let(:old_dir) { "#{root}/19.3.15/20260101000000" }
