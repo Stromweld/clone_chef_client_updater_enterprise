@@ -6,7 +6,11 @@ driver:
   port: <%= ENV["machine_port"] %>
   username: <%= ENV["machine_user"] %>
   password: <%= ENV["machine_pass"] %>
+  ssh_key: <%= ENV["machine_key"] %>
 
+# The Ubuntu CI job authenticates with an ephemeral ssh_key (machine_key) and the
+# others with machine_pass; the unused one renders empty (nil).
+#
 # The proxy driver's own host/port/username/password (above) are injected into
 # the transport only by Kitchen::Driver::SSHBase#backcompat_merged_state, which
 # runs on the converge/verify path. `kitchen exec` (used by the CI "Habitat-
@@ -19,6 +23,7 @@ driver:
 transport:
   username: <%= ENV["machine_user"] %>
   password: <%= ENV["machine_pass"] %>
+  ssh_key: <%= ENV["machine_key"] %>
   port: <%= ENV["machine_port"] %>
 
 platforms:
@@ -39,7 +44,7 @@ platforms:
               url="$(echo "$meta" | grep -o '"url":"[^"]*"' | cut -d'"' -f4)"
               deb=/tmp/chef-omnibus-18.deb
               curl -fsSL -o "$deb" "$url"
-              sudo dpkg -i --force-conflicts "$deb"
+              sudo dpkg -i "$deb"
               echo "installed omnibus Chef Infra Client"
             fi
   # GitHub's macOS runners are Apple Silicon, the only architecture chef-ice

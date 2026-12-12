@@ -103,7 +103,6 @@ jobs:
       KITCHEN_LOCAL_YAML: kitchen.proxy.yml
       machine_port: 22
       machine_user: test_user
-      machine_pass: Pass@word1
 
     runs-on: ubuntu-latest
     strategy:
@@ -122,24 +121,58 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v7
-      - name: Install Chef
-        uses: actionshub/chef-install@main
-        with:
-          license: ${{ vars.CHEF_LICENSE_KEY }}
-          chefDownloadUrl: chefdownload-commercial.chef.io
-          project: chef-workstation-enterprise
       - name: Setup Machine
+        # The converge target is this runner itself. Kitchen's SSH transport logs in
+        # as a throwaway user with an ephemeral key pair (no password) generated
+        # here for this job only.
         run: |
+          set -euo pipefail
           sudo apt-get update -y
           sudo apt-get install -y openssh-server
           sudo systemctl enable --now ssh
-          sudo useradd -m -s /bin/bash ${{ env.machine_user }}
-          echo "${{ env.machine_user }}:${{ env.machine_pass }}" | sudo chpasswd
-          sudo usermod -aG sudo ${{ env.machine_user }}
+          sudo useradd -m -s /bin/bash "${{ env.machine_user }}"
+          # '*' (unlike the '!' of a locked account) lets sshd accept key logins
+          # for a user that has no password.
+          sudo usermod -p '*' "${{ env.machine_user }}"
+          sudo usermod -aG sudo "${{ env.machine_user }}"
           echo "${{ env.machine_user }} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/${{ env.machine_user }}
+          key="${RUNNER_TEMP}/kitchen_ssh_key"
+          ssh-keygen -q -t ed25519 -N '' -C kitchen-ci -f "$key"
+          sudo install -d -m 700 -o "${{ env.machine_user }}" -g "${{ env.machine_user }}" "/home/${{ env.machine_user }}/.ssh"
+          sudo install -m 600 -o "${{ env.machine_user }}" -g "${{ env.machine_user }}" "$key.pub" "/home/${{ env.machine_user }}/.ssh/authorized_keys"
+          echo "machine_key=$key" >> "$GITHUB_ENV"
+          ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -p ${{ env.machine_port }} "${{ env.machine_user }}@localhost" 'sudo -n true && echo "ssh key login ok"'
+      - name: Start Kitchen container
+        # chef-workstation-enterprise (which provides Kitchen) conflicts with the
+        # chef-ice package this job installs on the runner, and it depends on
+        # test-kitchen, so it cannot be installed on the converge target. Kitchen
+        # runs in a container that shares the host network and reaches the runner
+        # over SSH instead; the runner stays the real converge target. The `chef/*`
+        # Habitat packages cannot be fetched without a Builder token, so a
+        # Habitat-only Kitchen install is not an option here.
+        run: |
+          set -euo pipefail
+          docker run -d --name kitchen --network host \
+            -e CHEF_LICENSE_KEY -e CHEF_LICENSE -e HAB_LICENSE -e KITCHEN_LOCAL_YAML \
+            -e machine_port -e machine_user -e machine_key \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$GITHUB_WORKSPACE" \
+            ubuntu:24.04 sleep infinity
+          docker exec kitchen bash -euo pipefail -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq curl ca-certificates git sudo >/dev/null
+            uri="https://chefdownload-commercial.chef.io/stable/chef-workstation-enterprise/metadata?p=ubuntu&pv=24.04&m=$(uname -m)&v=latest&direct=true&license_id=$CHEF_LICENSE_KEY"
+            url="$(curl -fsSL "$uri" | grep -o "\"url\":\"[^\"]*\"" | cut -d\" -f4)"
+            curl -fsSL -o /tmp/chef-workstation-enterprise.deb "$url"
+            apt-get install -y -qq /tmp/chef-workstation-enterprise.deb >/dev/null
+            kitchen version
+          '
+          # Kitchen runs as root in the container on a checkout owned by the runner user.
+          docker exec kitchen git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Kitchen Converge
         run: |
-          kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
+          docker exec kitchen kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
       - name: Habitat-backed second run (idempotency check)
         if: matrix.suite != 'multi-version'
         run: |
@@ -155,7 +188,7 @@ jobs:
 
           log="${RUNNER_TEMP}/idempotency-${instance}.log"
           cmd='export CHEF_LICENSE=accept-no-persist; export HAB_LICENSE=accept-no-persist; export CHEF_LICENSE_KEY="'"${{ vars.CHEF_LICENSE_KEY }}"'"; export TEST_KITCHEN=1; export IS_KITCHEN=true; root=/tmp/kitchen; [ -f /opt/kitchen/client.rb ] && root=/opt/kitchen; sudo -E /bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"'
-          kitchen exec "$instance" -c "$cmd" >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
+          docker exec kitchen kitchen exec "$instance" -c "$cmd" >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
 
           if ! grep -qE 'Infra Phase complete, 0/[1-9][0-9]* resources updated' "$log"; then
             echo "::error::Habitat-backed second run of $instance was not idempotent"
@@ -164,7 +197,7 @@ jobs:
           fi
       - name: Kitchen Verify
         run: |
-          kitchen verify ${{ matrix.suite }}-${{ matrix.os }}
+          docker exec kitchen kitchen verify ${{ matrix.suite }}-${{ matrix.os }}
 
   macos:
     env:
@@ -321,6 +354,9 @@ jobs:
           $env:PATH = "C:\hab\bin;$env:PATH"
           kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
       - name: Habitat-backed second run (idempotency check)
+        # `multi-version` is excluded like on Linux: its recipe installs the older
+        # baseline again on every converge, so it is never idempotent by design.
+        if: matrix.suite != 'multi-version'
         # A second top-level `kitchen converge` re-bootstraps via the
         # provisioner's own omnibus chef-client (`product_name: chef`,
         # `product_version: "18"`) regardless of what the first converge
