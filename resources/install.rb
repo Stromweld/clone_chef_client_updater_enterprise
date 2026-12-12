@@ -400,54 +400,34 @@ action :install do
         not_if { already_current.call }
         notify_installer.call(self, chef_env)
       end
-    elsif platform_family?('debian')
-      # :upgrade when the native package is already registered, else :install.
-      deb_action = current_native_version(new_resource.product_name).nil? ? :install : :upgrade
-      deb_pkg = dpkg_package new_resource.product_name do
-        source pkg_path
-        version pkg_version if pkg_version
-        action deb_action
-        not_if { already_current.call }
-        notify_installer.call(self, chef_env)
-      end
-
-      # Same failure mode as RPM below: dpkg records the version even when
-      # postinst (migrate-ice) failed, and dpkg_package then reports "up to
-      # date". `dpkg -i` of the same .deb re-runs postinst configure, and
-      # migrate-ice re-extracts the exact incomplete target release.
-      if pkg_version
-        execute "reinstall #{new_resource.product_name} #{pkg_version}" do
-          command ['dpkg', '-i', pkg_path]
-          environment('DEBIAN_FRONTEND' => 'noninteractive')
-          only_if { !deb_pkg.updated_by_last_action? && !already_current.call && native_version_installed?(new_resource.product_name, pkg_version) }
-          notify_installer.call(self, chef_env)
-        end
-      end
     else
-      # rpm_package works on every rpm platform family (dnf/yum/zypper alike) from a
-      # local file. chef-ice's %preun only acts on a full erase, so an upgrade
-      # leaves the previous version's /hab/pkgs directory in place.
-      rpm_action = current_native_version(new_resource.product_name).nil? ? :install : :upgrade
-      rpm_pkg = rpm_package new_resource.product_name do
+      # dpkg_package on Debian, rpm_package on every rpm platform family (dnf/yum/zypper
+      # alike, from a local file). chef-ice's %preun only acts on a full erase, so an
+      # upgrade leaves the previous version's /hab/pkgs directory in place. :upgrade when
+      # the native package is already registered, else :install.
+      deb = platform_family?('debian')
+      native_action = current_native_version(new_resource.product_name).nil? ? :install : :upgrade
+      native_pkg = declare_resource(deb ? :dpkg_package : :rpm_package, new_resource.product_name) do
         source pkg_path
         version pkg_version if pkg_version
-        action rpm_action
+        action native_action
         not_if { already_current.call }
         notify_installer.call(self, chef_env)
       end
 
-      # rpm records a package even when its %post (migrate-ice) fails, so a
-      # failed migration leaves rpm reporting the target version while no
-      # release with IDENT exists under /hab/pkgs. rpm_package then reports
-      # "up to date" forever (Chef's package provider short-circuits on an
-      # installed version match), so reinstall the same file explicitly in
-      # exactly that state. --replacepkgs re-runs %post; migrate-ice removes the
-      # exact incomplete target release directory (no IDENT) and retries. If it
-      # still fails, the verification below fails the converge.
+      # The package database records a package even when its post-install
+      # (migrate-ice) failed, so a failed migration leaves it reporting the target
+      # version while no release with IDENT exists under /hab/pkgs, and the package
+      # resource then reports "up to date" forever. Reinstall the same file explicitly
+      # in exactly that state: `dpkg -i` re-runs postinst configure and
+      # `rpm -U --replacepkgs` re-runs %post, and migrate-ice removes the exact
+      # incomplete target release directory (no IDENT) and retries. If it still fails,
+      # the verification below fails the converge.
       if pkg_version
         execute "reinstall #{new_resource.product_name} #{pkg_version}" do
-          command ['rpm', '-U', '--replacepkgs', pkg_path]
-          only_if { !rpm_pkg.updated_by_last_action? && !already_current.call && native_version_installed?(new_resource.product_name, pkg_version) }
+          command(deb ? ['dpkg', '-i', pkg_path] : ['rpm', '-U', '--replacepkgs', pkg_path])
+          environment('DEBIAN_FRONTEND' => 'noninteractive') if deb
+          only_if { !native_pkg.updated_by_last_action? && !already_current.call && native_version_installed?(new_resource.product_name, pkg_version) }
           notify_installer.call(self, chef_env)
         end
       end
