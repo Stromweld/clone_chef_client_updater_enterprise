@@ -263,7 +263,15 @@ jobs:
           esac
 
           log="${RUNNER_TEMP}/idempotency-${instance}.log"
-          cmd='export CHEF_LICENSE=accept-no-persist; export HAB_LICENSE=accept-no-persist; export CHEF_LICENSE_KEY="'"${{ vars.CHEF_LICENSE_KEY }}"'"; export TEST_KITCHEN=1; export IS_KITCHEN=true; root=/tmp/kitchen; sudo -E /usr/local/bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"'
+          # Workaround for a chef-ice macOS packaging bug (see AGENTS.md): the Habitat
+          # Ruby behind /usr/local/bin/chef-client has OpenSSL's default CA bundle
+          # compiled in as a core/openssl path that does not exist on disk, and the
+          # binstub sets no SSL_CERT_FILE, so every HTTPS call fails with "unable to
+          # get local issuer certificate". Point it at the core/cacerts bundle named
+          # by the installed release's own RUNTIME_ENVIRONMENT. Certificate
+          # verification stays on; the run fails loudly if the bundle is missing.
+          ca_fix='rel="$(dirname "$(dirname "$(readlink -f /usr/local/bin/chef-client)")")"; f="$(sed -n "s/^SSL_CERT_FILE=//p" "$rel/RUNTIME_ENVIRONMENT" | tr -d \")"; test -f "$f" || { echo "SSL_CERT_FILE from $rel/RUNTIME_ENVIRONMENT is missing: $f" >&2; exit 1; }; export SSL_CERT_FILE="$f"'
+          cmd='export CHEF_LICENSE=accept-no-persist; export HAB_LICENSE=accept-no-persist; export CHEF_LICENSE_KEY="'"${{ vars.CHEF_LICENSE_KEY }}"'"; export TEST_KITCHEN=1; export IS_KITCHEN=true; '"$ca_fix"'; root=/tmp/kitchen; sudo -E /usr/local/bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"'
           kitchen exec "$instance" -c "$cmd" >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
 
           if ! grep -qE 'Infra Phase complete, 0/[1-9][0-9]* resources updated' "$log"; then
