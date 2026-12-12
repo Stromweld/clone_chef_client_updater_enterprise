@@ -996,5 +996,8 @@ Because this repo sets
 `KITCHEN_LOCAL_YAML` explicitly (bypassing the usual `kitchen.local.yml` auto-merge), temporary
 edits must go directly into `kitchen.dokken.yml`.
 
-`CHEF_LICENSE_KEY` is a public GitHub Actions repository **variable**, not a secret — retrieve it
-via `gh variable get CHEF_LICENSE_KEY --repo <owner>/<repo>`.
+`CHEF_LICENSE_KEY` and `HAB_AUTH_TOKEN` are GitHub Actions repository **secrets**, matching the
+destination repository (`chef/chef_client_updater_enterprise`), which has no `vars.CHEF_LICENSE_KEY`.
+Workflows read `secrets.CHEF_LICENSE_KEY` (reusable workflows get it through `secrets: inherit`) and
+there is no `gh` command that reads a secret back, so local runs take the key from the maintainer's
+own license file instead. Never write either value into `run:` text; pass it through `env:`.
