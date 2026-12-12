@@ -294,8 +294,15 @@ module ChefClientUpdaterEnterprise
       false
     end
 
-    # Returns a sorted array of VERSION/RELEASE subdirectory paths under hab_pkg_root(pkg).
-    # Sorted by basename (release timestamps are monotonically increasing).
+    # Returns the VERSION/RELEASE subdirectory paths under hab_pkg_root(pkg), oldest
+    # first. This is the ONE place release order is decided: every consumer (install's
+    # early return, hab_pkg_dir_for, binlinks, the scheduler path, cleanup retention)
+    # reads `.last` or filters this list, so none may sort on its own.
+    #
+    # Order is VERSION first, then RELEASE, matching `hab pkg list` (habitat_core's
+    # PackageIdent::by_parts_cmp); see hab_release_sort_key. Release timestamps alone
+    # are not enough: a rebuild of 19.4.46 made after 19.4.46.1 has the newer
+    # timestamp but is still the older version.
     # Returns an empty array if the root directory does not exist.
     #
     # Only release directories containing an IDENT file count. A release
@@ -309,13 +316,46 @@ module ChefClientUpdaterEnterprise
 
       ::Dir.glob("#{root}/*/*")
            .select { |d| ::File.directory?(d) && regular_ident?(::File.join(d, 'IDENT')) }
-           .sort_by { |d| ::File.basename(d) }
+           .sort_by { |d| hab_release_sort_key(d) }
     end
 
-    # The newest complete release directory of `pkg` for `version`, or nil. A nil or
-    # 'latest' version means the newest release of any version; an explicit version
-    # means the newest release of exactly that version, so a rollback pin is never
-    # silently resolved to a newer release.
+    # Sort key for a .../VERSION/RELEASE directory: [valid, numbers, plain, extension,
+    # release, path]. Mirrors habitat_core's version_sort and by_parts_cmp:
+    #
+    # * the version is the first run of digits and dots (the regex is unanchored, as in
+    #   Habitat's split_version) followed by an optional extension; each dot-separated
+    #   number compares numerically (19.4.9 < 19.4.10), and missing trailing numbers
+    #   count as 0 (19.4.46 == 19.4.46.0 < 19.4.46.1);
+    # * on equal numbers a version WITHOUT an extension beats one with it
+    #   (1.0.0 > 1.0.0-alpha1), and two extensions compare as text; a single leading
+    #   '-' is dropped from the extension;
+    # * equal versions fall back to the release, compared as text.
+    #
+    # Habitat treats an unparseable version as "less than" whatever it is compared with,
+    # which is not a total order. Here such a directory gets valid 0 and so sorts below
+    # every parseable one (never raising and never outranking a real release), ordered
+    # among itself by release then path. Every key has the same shape and types, so
+    # sort_by never compares across types. Plain Ruby, no Gem::Version: that class
+    # rejects extensions Habitat accepts and ranks them differently.
+    def hab_release_sort_key(dir)
+      version = hab_dir_version(dir).to_s
+      release = ::File.basename(dir)
+      match = version.match(/([\d.]+)(.+)?/)
+      parts = match && match[1].split('.', -1)
+      return [0, [], 0, '', release, dir] unless parts&.all? { |part| part.match?(/\A\d+\z/) }
+
+      numbers = parts.map(&:to_i)
+      numbers.pop while numbers.last&.zero?
+      extension = match[2]
+      extension = extension[1..] if extension && extension.length > 1 && extension.start_with?('-')
+      [1, numbers, extension ? 0 : 1, extension.to_s, release, dir]
+    end
+
+    # The newest complete release directory of `pkg` for `version`, or nil, where
+    # "newest" is hab_pkg_dirs order (version, then release). A nil or 'latest'
+    # version means the newest release of any version; an explicit version means the
+    # newest release of exactly that version, so a rollback pin is never silently
+    # resolved to a newer release.
     def hab_pkg_dir_for(pkg, version = nil)
       dirs = hab_pkg_dirs(pkg)
       return dirs.last if version.nil? || version == 'latest'

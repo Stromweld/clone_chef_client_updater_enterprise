@@ -26,7 +26,7 @@ declare it directly.
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
 | `habitat_package` | String | `'chef/chef-infra-client'` | Habitat package identifier to resolve. Must be a bare `origin/name` ident. |
-| `version` | String | `'latest'` | Version to resolve. `'latest'` (any casing) resolves to the newest installed release; an explicit version resolves to that exact release, so an intentionally pinned/rolled-back version is not silently overridden by a newer one that happens to also be installed. |
+| `version` | String | `'latest'` | Version to resolve. `'latest'` (any casing) resolves to the newest installed release (highest version, then release timestamp, as `hab pkg list` orders them); an explicit version resolves to that exact release, so an intentionally pinned/rolled-back version is not silently overridden by a newer one that happens to also be installed. |
 | `windows_target_dir` | String | `FS_ROOT`, then `SystemDrive` | Windows Habitat drive root; automatically passed by `install` when explicitly configured. |
 
 ## How the binary path is resolved

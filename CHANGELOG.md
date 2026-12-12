@@ -38,6 +38,10 @@ This file is used to list changes made in each version of the chef_client_update
   (`hab_pkg_dirs.last`) instead of asking `hab pkg list`, the filesystem and the native package
   database in turn; the internal helpers `current_installed_version`, `current_hab_version` and
   `current_hab_ident`, and the macOS receipt branch of `current_native_version`, are removed
+- helpers: order installed Habitat releases by version first and release second, as `hab pkg list`
+  does, through one comparator in `hab_pkg_dirs`. Release timestamps alone picked a rebuild of an
+  older version made after a newer version as the newest release, which `latest`, the pinned early
+  return, `binlinks`, scheduler paths and `cleanup` all follow
 - remove_omnibus: empty `/opt/chef` instead of deleting it when it is a mount point
 - macOS (Apple Silicon, macOS 14+) support: Download API architecture `arm64` is sent as `aarch64`,
   `hab` is also found at `/opt/hab/bin/hab`, and `remove_omnibus` deletes the omnibus symlinks left

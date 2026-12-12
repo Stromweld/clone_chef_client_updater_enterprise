@@ -387,7 +387,7 @@ default, `Property#get` only re-evaluates while the property is unset; the first
 **`chef_client_hab_binary_path` takes the resource's `version`, not just `pkg`, and resolves the
 PINNED version** rather than always `hab_pkg_dirs(pkg).last`. Multiple versions can coexist under
 `/hab/pkgs`; a user pinning an older release (rolling back a regression) must not be silently
-repointed at a newer one. `latest` resolves to `.last`; any explicit version filters to it.
+repointed at a newer one. `latest` resolves to `.last`; any explicit version filters to it (newest release of THAT version).
 
 Declaration order relative to `install` does not matter — Chef compiles the whole resource
 collection before converging. **Gotcha**: inside `action_class`, `run_context` is a CHILD
@@ -968,7 +968,7 @@ installer scripts (`-f`) still follow symlinks. It marks a usable release, not p
 arrived.
 
 The early return in `action :install` compares the pin with the NEWEST complete release only
-(`hab_pkg_dirs(pkg).last`, nil-guarded when nothing is installed). The native package database or
+(`hab_pkg_dirs(pkg).last`, newest in version-then-release order, nil-guarded when nothing is installed). The native package database or
 `hab pkg path` can report a version whose directory has no `IDENT` (an interrupted migration), and
 returning early there reports "up to date" while the verification never runs, so those sources are
 not consulted. Do not compare against *any* release (`.any?`): a rollback pin while a newer release
@@ -998,6 +998,26 @@ platform with the option-A builds):
   properties never reached the MSI execution and migrate-ice removed the older release. Do not
   create an empty `IDENT`, which would hide an incomplete release. MSIs built before the
   old-release-removal fix still delete older releases on upgrade (accepted, documented risk).
+
+## Release Order Is Version, Then Release
+
+`Helpers#hab_pkg_dirs` is the one place release order is decided; every consumer takes `.last` of it
+or filters it (`hab_pkg_dir_for` for `latest` and for a pin, `install`'s early return, `binlinks`,
+`Helpers#chef_client_hab_binary_path` for schedulers, `cleanup`'s retention, `hab_binary`).
+**Release order is version-then-release, matching `hab pkg list` (`PackageIdent::by_parts_cmp`); do
+not reintroduce timestamp-only sorting, and do not sort release directories anywhere else.** The two
+orders disagree when a lower version has a newer timestamp, e.g. a rebuild of 19.4.46 made after
+19.4.46.1: timestamp order would pick the rebuild as "newest", the early return would then accept
+a pin of 19.4.46, and `latest` and `cleanup` would keep the wrong release.
+
+`Helpers#hab_release_sort_key` follows habitat_core's `version_sort`: dot-separated numbers compare
+numerically (19.4.9 < 19.4.10), missing trailing numbers are zero (19.4.46 < 19.4.46.1), a version
+with an extension (`-alpha1`) ranks below the same numbers without one and extensions compare as text,
+then the release breaks ties. Habitat calls an unparseable version "less than" anything, which is not
+a total order; here such a directory gets a leading `0` in the key and sorts below every valid
+version without raising. It is deliberately not `Gem::Version`, which rejects extensions Habitat
+accepts (`1.0.0-rc.0`) and ranks prereleases differently. `spec/unit/libraries/helpers_spec.rb` pins the
+rules; the resource specs use an inverted-timestamp fixture.
 
 ## Local Dokken Testing (Apple Silicon)
 

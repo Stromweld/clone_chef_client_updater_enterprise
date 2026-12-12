@@ -34,8 +34,8 @@ default_action :create
 action_class do
   include ChefClientUpdaterEnterprise::Helpers
 
-  # The release directory to binlink: the newest for version 'latest', else the newest
-  # of the requested version. Nil when nothing is installed.
+  # The release directory to binlink: the newest (highest version, then release) for
+  # version 'latest', else the newest of the requested version. Nil when nothing is installed.
   def resolved_dir
     dirs = hab_pkg_dirs(new_resource.habitat_package)
     return if dirs.empty?

@@ -29,7 +29,7 @@ use 'partials'
 property :keep_versions, Integer,
          callbacks: { 'must be at least 1' => ->(v) { v >= 1 } },
          default: 1,
-         description: 'Number of most recently installed Habitat versions to retain.'
+         description: 'Number of newest Habitat releases to retain, ordered by version and then release (as `hab pkg list` does).'
 
 default_action :cleanup
 

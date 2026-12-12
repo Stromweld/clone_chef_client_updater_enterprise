@@ -162,7 +162,8 @@ action :install do
   end
 
   # Return early only when the NEWEST complete release (one with a regular IDENT, which
-  # is all hab_pkg_dirs lists) is the pinned version. Comparing against the newest, not
+  # is all hab_pkg_dirs lists; newest means highest version, then release) is the pinned
+  # version. Comparing against the newest, not
   # any release, keeps a rollback pin from skipping the binlink and scheduler repoint
   # while a newer release exists. A registered version whose release has no IDENT (an
   # incomplete migration) is not complete, so it reaches the install path and its

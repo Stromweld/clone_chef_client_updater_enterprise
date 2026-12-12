@@ -38,7 +38,7 @@ Introduced: v0.1.0
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
 | `habitat_package` | String | `'chef/chef-infra-client'` | Habitat package identifier to binlink. Must be a bare `origin/name` ident. |
-| `version` | String | `'latest'` | `'latest'` (accepted in any casing) uses the most recently installed version; specify an exact version to pin. |
+| `version` | String | `'latest'` | `'latest'` (accepted in any casing) uses the newest installed release (highest version, then release timestamp, the order of `hab pkg list`); specify an exact version to pin. |
 | `windows_target_dir` | String | `FS_ROOT`, then `SystemDrive` | Windows drive root; normally inherited from the install's persistent `FS_ROOT`. |
 | `force` | true, false | `true` | Delete a stale non-symlink file occupying the binlink destination before linking. Does not affect the `--force` flag passed to `hab pkg binlink`, which is always set. |
 
