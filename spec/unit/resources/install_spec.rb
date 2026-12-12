@@ -455,6 +455,80 @@ describe 'chef_client_updater_enterprise_install' do
       end
     end
 
+    # Every native package resource shares the same wiring: skipped when the target
+    # release is already on disk, and bracketed by the settings file (created :before,
+    # deleted :delayed) with a :delayed scheduler reconvergence.
+    context 'native package resource wiring' do
+      {
+        'dpkg_package' => [:dpkg_package, 'chef-ice'],
+        'rpm_package' => [:rpm_package, 'chef-ice'],
+        'dmg_package' => [:dmg_package, 'chef-ice-19.4.61'],
+      }.each do |label, (type, name)|
+        context "for #{label}" do
+          let(:run) do
+            case type
+            when :dpkg_package then deb_run
+            when :rpm_package then linux_install('almalinux', '9', 'https://example.invalid/chef-ice-19.4.61-1.x86_64.rpm')
+            else
+              converge_resource(platform: 'mac_os_x', version: '12') do
+                node.automatic['kernel']['machine'] = 'arm64'
+                chef_client_updater_enterprise_install 'chef-ice' do
+                  version '19.4.61'
+                  license_key 'abc123'
+                  download_url 'https://example.invalid/chef-ice-19.4.61-1_arm64.dmg'
+                  checksum 'a' * 64
+                end
+              end
+            end
+          end
+          let(:pkg) { run.find_resource(type, name) }
+
+          it 'creates the settings file :before, deletes it :delayed and reconverges :delayed' do
+            expect(notified?(pkg, "file[#{env_file}]", :create, :before)).to be true
+            expect(notified?(pkg, "file[#{env_file}]", :delete, :delayed)).to be true
+            expect(notified?(pkg, reconverge, :reconverge, :delayed)).to be true
+            expect(pkg.before_notifications.length).to eq(1)
+            expect(pkg.delayed_notifications.length).to eq(2)
+          end
+
+          it 'declares the :before target ahead of the package (unified_mode requires it)' do
+            names = run.resource_collection.all_resources.map(&:to_s)
+            expect(names.index("file[#{env_file}]")).to be < names.index(pkg.to_s)
+          end
+
+          it 'skips the package once the target release is on disk and not before' do
+            expect(pkg.should_skip?(:install)).to be_falsey
+            allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+              .to receive(:hab_pkg_dirs).and_return(['/hab/pkgs/chef/chef-infra-client/19.4.61/20260601120000'])
+            expect(pkg.should_skip?(:install)).to be_truthy
+          end
+        end
+      end
+
+      it 'passes the pinned version and the staged package to dpkg and rpm' do
+        expect(deb_run.find_resource(:dpkg_package, 'chef-ice').version).to eq('19.4.61')
+        rpm = linux_install('almalinux', '9', 'https://example.invalid/chef-ice-19.4.61-1.x86_64.rpm')
+        expect(rpm.find_resource(:rpm_package, 'chef-ice').version).to eq('19.4.61')
+        expect(rpm.find_resource(:rpm_package, 'chef-ice').source).to end_with('chef-ice-19.4.61.rpm')
+      end
+
+      it 'sets DEBIAN_FRONTEND only on the deb reinstall' do
+        rpm = linux_install('almalinux', '9', 'https://example.invalid/chef-ice-19.4.61-1.x86_64.rpm', manage_binlinks: false)
+        deb = deb_run(manage_binlinks: false)
+        expect(deb.find_resource(:execute, 'reinstall chef-ice 19.4.61').environment).to eq('DEBIAN_FRONTEND' => 'noninteractive')
+        expect(rpm.find_resource(:execute, 'reinstall chef-ice 19.4.61').environment).to be_nil
+      end
+
+      it 'declares no reinstall execute when the version is unknown' do
+        run = converge_resource(platform: 'ubuntu', version: '24.04') do
+          chef_client_updater_enterprise_install 'chef-ice' do
+            download_url 'https://example.invalid/chef-ice-latest_amd64.deb'
+          end
+        end
+        expect(run.resource_collection.all_resources.map(&:to_s).grep(/execute\[reinstall/)).to be_empty
+      end
+    end
+
     it 'installs the macOS .dmg with dmg_package as a pkg from the versioned volume' do
       run = converge_resource(platform: 'mac_os_x', version: '12') do
         node.automatic['kernel']['machine'] = 'arm64'
