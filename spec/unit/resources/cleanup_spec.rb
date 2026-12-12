@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'tmpdir'
+require 'fileutils'
 
 describe 'chef_client_updater_enterprise_cleanup' do
   let(:root) { '/hab/pkgs/chef/chef-infra-client' }
@@ -15,6 +17,7 @@ describe 'chef_client_updater_enterprise_cleanup' do
   def stub_installed_dirs(root, dirs)
     allow(::File).to receive(:directory?).and_call_original
     allow(::File).to receive(:directory?).with(root).and_return(true)
+    allow(::Dir).to receive(:glob).and_call_original
     allow(::Dir).to receive(:glob).with("#{root}/*/*").and_return(dirs)
     dirs.each { |d| allow(::File).to receive(:directory?).with(d).and_return(true) }
     allow(::File).to receive(:file?).and_call_original
@@ -153,6 +156,81 @@ describe 'chef_client_updater_enterprise_cleanup' do
       expect { chef_run }.to raise_error(
         Chef::Exceptions::ValidationFailed, /keep_versions/
       )
+    end
+  end
+
+  # Real temp-dir Habitat tree (hab_pkg_root pointed at it) so DEPS/TDEPS scanning
+  # runs against actual files, the way Habitat writes them.
+  context 'a release another installed Habitat package depends on' do
+    let(:tmp) { Dir.mktmpdir('hab-pkgs') }
+    let(:pkgs) { File.join(tmp, 'pkgs') }
+    let(:root) { File.join(pkgs, 'chef/chef-infra-client') }
+    let(:old_ident) { 'chef/chef-infra-client/19.4.46/20261016182430' }
+    let(:mid_ident) { 'chef/chef-infra-client/19.4.46.1/20261101000000' }
+    let(:new_ident) { 'chef/chef-infra-client/19.4.46.1/20261210085019' }
+    let(:dependent_ident) { 'chef/chef-workstation/25.1.1/20261016200000' }
+
+    def make_pkg(ident, files = {})
+      dir = File.join(pkgs, ident)
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, 'IDENT'), "#{ident}\n")
+      files.each { |name, content| File.write(File.join(dir, name), content) }
+    end
+
+    before do
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:hab_pkg_root) { |_, pkg| File.join(pkgs, pkg) }
+      allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:hab_binary).and_return('/hab/bin/hab')
+      stub_running_ident('/opt/chef/embedded/lib/ruby/gems/3.1.0/gems/chef-19.0.0')
+      make_pkg(old_ident)
+      make_pkg(mid_ident)
+      make_pkg(new_ident)
+    end
+
+    after { FileUtils.remove_entry(tmp) }
+
+    let(:chef_run) do
+      converge_resource do
+        chef_client_updater_enterprise_cleanup 'trim' do
+          keep_versions 1
+        end
+      end
+    end
+
+    context 'listed in the dependent package DEPS' do
+      before { make_pkg(dependent_ident, 'DEPS' => "#{old_ident}\ncore/other/1.0.0/20260101000000\n") }
+
+      it 'declares no uninstall for the release and warns naming the dependent' do
+        expect(Chef::Log).to receive(:warn).with(/Skipping #{Regexp.escape(old_ident)}.*#{Regexp.escape(dependent_ident)}/)
+        expect(removed_idents(chef_run)).to contain_exactly(mid_ident)
+      end
+    end
+
+    context 'listed only in the dependent package TDEPS' do
+      before { make_pkg(dependent_ident, 'DEPS' => "core/other/1.0.0/20260101000000\n", 'TDEPS' => "#{old_ident}\r\n") }
+
+      it 'still counts as a dependent' do
+        expect(Chef::Log).to receive(:warn).with(/Skipping #{Regexp.escape(old_ident)}.*#{Regexp.escape(dependent_ident)}/)
+        expect(removed_idents(chef_run)).to contain_exactly(mid_ident)
+      end
+    end
+
+    context 'with no dependents' do
+      before { make_pkg(dependent_ident, 'DEPS' => "core/other/1.0.0/20260101000000\n", 'TDEPS' => "core/other/1.0.0/20260101000000\n") }
+
+      it 'declares an uninstall for every release beyond the retained count' do
+        expect(removed_idents(chef_run)).to contain_exactly(old_ident, mid_ident)
+      end
+    end
+
+    context 'when the dependent directory has no regular IDENT' do
+      before do
+        make_pkg(dependent_ident, 'DEPS' => "#{old_ident}\n")
+        File.delete(File.join(pkgs, dependent_ident, 'IDENT'))
+      end
+
+      it 'ignores it, as it is not an installed package' do
+        expect(removed_idents(chef_run)).to contain_exactly(old_ident, mid_ident)
+      end
     end
   end
 end

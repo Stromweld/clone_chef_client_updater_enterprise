@@ -70,6 +70,18 @@ action :cleanup do
       next
     end
 
+    # Habitat refuses to uninstall a release another installed package depends on
+    # (e.g. the Chef Workstation's own chef-infra-client). Skip it, loudly, rather
+    # than failing the converge; any other uninstall failure still fails it.
+    dependents = hab_pkg_dependents(new_resource.habitat_package, ident)
+    unless dependents.empty?
+      Chef::Log.warn(
+        "chef_client_updater_enterprise_cleanup: Skipping #{ident}; installed Habitat package(s) " \
+        "depend on it: #{dependents.join(', ')}."
+      )
+      next
+    end
+
     execute "remove Habitat package #{ident}" do
       command "#{hab_binary.shellescape} pkg uninstall #{ident.shellescape}"
       environment hab_env

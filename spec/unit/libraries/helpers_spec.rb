@@ -841,6 +841,50 @@ describe ChefClientUpdaterEnterprise::Helpers do
     end
   end
 
+  describe '#hab_pkg_dependents' do
+    let(:tmp) { Dir.mktmpdir('hab-pkgs') }
+    let(:ident) { 'chef/chef-infra-client/19.4.46/20261016182430' }
+
+    def make_pkg(pkg_ident, files = {}, ident_file: true)
+      dir = File.join(tmp, 'pkgs', pkg_ident)
+      FileUtils.mkdir_p(dir)
+      File.write(File.join(dir, 'IDENT'), pkg_ident) if ident_file
+      files.each { |name, content| File.write(File.join(dir, name), content) }
+    end
+
+    before do
+      allow(host).to receive(:hab_pkg_root) { |pkg| File.join(tmp, 'pkgs', pkg) }
+      make_pkg(ident)
+    end
+
+    after { FileUtils.remove_entry(tmp) }
+
+    it 'is empty when nothing depends on the release' do
+      make_pkg('core/other/1.0.0/20260101000000', { 'DEPS' => "core/zlib/1.3/20260101000000\n" })
+      expect(host.hab_pkg_dependents('chef/chef-infra-client', ident)).to eq([])
+    end
+
+    it 'finds a package listing the release in DEPS' do
+      make_pkg('chef/chef-workstation/25.1.1/20261016200000', { 'DEPS' => "#{ident}\n" })
+      expect(host.hab_pkg_dependents('chef/chef-infra-client', ident)).to eq(['chef/chef-workstation/25.1.1/20261016200000'])
+    end
+
+    it 'finds a package listing the release only in TDEPS, tolerating CRLF' do
+      make_pkg('chef/chef-workstation/25.1.1/20261016200000', { 'TDEPS' => "core/a/1/2\r\n#{ident}\r\n" })
+      expect(host.hab_pkg_dependents('chef/chef-infra-client', ident)).to eq(['chef/chef-workstation/25.1.1/20261016200000'])
+    end
+
+    it 'does not match a different release of the same package' do
+      make_pkg('chef/chef-workstation/25.1.1/20261016200000', { 'DEPS' => "chef/chef-infra-client/19.4.46/20260000000000\n" })
+      expect(host.hab_pkg_dependents('chef/chef-infra-client', ident)).to eq([])
+    end
+
+    it 'ignores directories without a regular IDENT' do
+      make_pkg('chef/chef-workstation/25.1.1/20261016200000', { 'DEPS' => "#{ident}\n" }, ident_file: false)
+      expect(host.hab_pkg_dependents('chef/chef-infra-client', ident)).to eq([])
+    end
+  end
+
   describe '#scrub_license_key' do
     it 'redacts the key anywhere it appears' do
       expect(host.scrub_license_key('a=key&b=key', 'key')).to eq('a=REDACTED&b=REDACTED')

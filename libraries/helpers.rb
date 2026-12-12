@@ -320,6 +320,37 @@ module ChefClientUpdaterEnterprise
       !::File.symlink?(path) && ::File.file?(path)
     end
 
+    # Idents of the OTHER installed Habitat packages (any origin/name) that depend
+    # on `ident` (origin/name/version/release), found by scanning the DEPS and
+    # TDEPS files Habitat writes into every package directory. Habitat refuses to
+    # uninstall a package another installed package depends on ("It is a
+    # dependency of N packages"), so callers use this to skip such releases up
+    # front instead of failing the converge. Pure filesystem reads, so the check
+    # is identical on Linux, macOS and Windows and needs no hab CLI. Like
+    # hab_pkg_dirs, a directory only counts as an installed package when it holds
+    # a regular IDENT file.
+    def hab_pkg_dependents(pkg, ident)
+      pkgs_root = hab_pkg_root(pkg).delete_suffix("/#{pkg}")
+      ::Dir.glob("#{pkgs_root}/*/*/*/*").sort.filter_map do |dir|
+        next unless ::File.directory?(dir) && regular_ident?(::File.join(dir, 'IDENT'))
+
+        owner = dir.delete_prefix("#{pkgs_root}/")
+        next if owner == ident
+
+        owner if %w(DEPS TDEPS).any? { |name| hab_deps_file_lists?(::File.join(dir, name), ident) }
+      end
+    end
+
+    # True when the DEPS/TDEPS file at `path` lists `ident`, one ident per line.
+    # A missing file simply means "no dependencies recorded".
+    def hab_deps_file_lists?(path, ident)
+      return false unless ::File.file?(path)
+
+      ::File.readlines(path).any? { |line| line.strip == ident }
+    rescue Errno::ENOENT
+      false
+    end
+
     # Builds the full 'origin/name/version/release' ident string for a directory
     # returned by hab_pkg_dirs(pkg), or nil if it doesn't have the expected
     # VERSION/RELEASE shape. Shared by chef_client_updater_enterprise_binlinks

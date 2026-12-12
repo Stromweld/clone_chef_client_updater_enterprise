@@ -9,6 +9,8 @@ Removal is driven directly via `hab pkg uninstall <origin>/<name>/<version>/<rel
 
 The Habitat ident backing the *currently running* `chef-client` process is always excluded from removal, even if it would otherwise fall outside the retained count — removing it out from under the running process would break the converge.
 
+A release that another installed Habitat package depends on is skipped, with a warning naming the dependent package(s), rather than failing the converge. Habitat refuses to uninstall such a release (`It is a dependency of N packages`); the typical case is the `chef/chef-infra-client` release that Chef Workstation itself is built on. The dependency is detected before any uninstall by scanning the `DEPS` and `TDEPS` files of every other installed package directory (one with a regular `IDENT` file) under the Habitat package root, so it behaves the same on Linux, macOS and Windows. Any other uninstall failure still fails the converge.
+
 Introduced: v0.1.0
 
 ## Actions
