@@ -604,6 +604,47 @@ describe ChefClientUpdaterEnterprise::Helpers do
       expect(host.running_under_hab?).to be true
       expect(host.running_hab_ident).to eq('chef/chef-infra-client/19.3.15/20260601120000')
     end
+
+    context 'on macOS' do
+      before { host.fake_platform = 'mac_os_x' }
+
+      it 'recognizes the omnibus install under /opt/chef' do
+        allow(host).to receive(:running_chef_root).and_return('/opt/chef')
+        expect(host.running_under_omnibus?).to be true
+        expect(host.running_under_hab?).to be false
+      end
+
+      it 'recognizes the Habitat install under /opt/hab and extracts the running ident' do
+        allow(host).to receive(:running_chef_root)
+          .and_return('/opt/hab/pkgs/chef/chef-infra-client/19.4.46.1/20261210085019')
+        expect(host.running_under_omnibus?).to be false
+        expect(host.running_under_hab?).to be true
+        expect(host.running_hab_ident).to eq('chef/chef-infra-client/19.4.46.1/20261210085019')
+      end
+    end
+  end
+
+  describe 'macOS Habitat binary and receipts' do
+    before { host.fake_platform = 'mac_os_x' }
+
+    it 'finds hab at /opt/hab/bin/hab, the macOS equivalent of /hab/bin/hab' do
+      allow(::File).to receive(:executable?).and_return(false)
+      allow(::File).to receive(:executable?).with('/opt/hab/bin/hab').and_return(true)
+      expect(host.hab_binary).to eq('/opt/hab/bin/hab')
+    end
+
+    it 'returns nil when no candidate is executable' do
+      allow(::File).to receive(:executable?).and_return(false)
+      expect(host.hab_binary).to be_nil
+    end
+
+    it 'pins the pkgutil receipt ids per native package' do
+      expect(ChefClientUpdaterEnterprise::Helpers::MACOS_PKG_RECEIPTS).to eq(
+        'chef-ice' => %w(io.chef.chef-ice.core),
+        'chef' => %w(com.getchef.pkg.chef com.chef.chef)
+      )
+      expect(host.macos_pkg_receipts('other')).to eq(['com.chef.other'])
+    end
   end
 
   # Regression coverage for the Windows "'msiexec' is not recognized as an

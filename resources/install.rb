@@ -220,6 +220,19 @@ action :install do
   macos_direct_latest = platform?('mac_os_x') && new_resource.download_url && pkg_version.nil?
   resolved_pkg_version = { value: pkg_version }
 
+  # dmg_package's idempotency is unversioned, so a direct 'latest' DMG needs its
+  # version read from PackageInfo for the Habitat-directory guard below. That read
+  # is resolved lazily (and memoized) by the guards that need it, after the download
+  # has run, instead of in a ruby_block: a ruby_block without a guard reports itself
+  # updated on every converge and would break steady-state idempotency. Returns nil
+  # until the DMG has been downloaded (e.g. in why-run).
+  resolve_pkg_version = lambda do
+    if macos_direct_latest && resolved_pkg_version[:value].nil? && ::File.file?(pkg_path)
+      resolved_pkg_version[:value] = macos_dmg_package_version(pkg_path)
+    end
+    resolved_pkg_version[:value]
+  end
+
   # Downloads routinely fail for a few minutes after a new release appears: the
   # Commercial Download API advertises the version as soon as it is published, but
   # the artifact still has to propagate to the caller's nearest CDN edge. Until it
@@ -264,14 +277,6 @@ action :install do
     action :create
   end
 
-  # dmg_package's idempotency is unversioned, so a direct 'latest' DMG needs its
-  # version read from PackageInfo for the Habitat-directory guard below.
-  if macos_direct_latest
-    ruby_block 'resolve chef-ice version from downloaded macOS package' do
-      block { resolved_pkg_version[:value] = macos_dmg_package_version(pkg_path) }
-    end
-  end
-
   # The fixed installers always run migrate-ice themselves. If THIS chef-client is
   # the omnibus install, migrate-ice must not be asked to delete /opt/chef: its
   # running-client guard would wait on this very process and fail. Removal of the
@@ -287,11 +292,11 @@ action :install do
   # True when the target version's Habitat package is already on disk. Nil
   # pkg_version (download_url with version 'latest') leaves idempotency to the
   # native package resource below, except macOS where the version is read from
-  # the downloaded PackageInfo before the installer runs.
+  # the downloaded PackageInfo (read lazily by resolve_pkg_version).
   hab_pkg = new_resource.habitat_package
   already_current = lambda do
-    resolved_pkg_version[:value] &&
-      hab_pkg_dirs(hab_pkg).any? { |d| hab_dir_version(d) == resolved_pkg_version[:value] }
+    version = resolve_pkg_version.call
+    version && hab_pkg_dirs(hab_pkg).any? { |d| hab_dir_version(d) == version }
   end
 
   installed_version = current_native_version(new_resource.product_name)
@@ -408,7 +413,7 @@ action :install do
       dmg_package "#{new_resource.product_name}-#{pkg_version || 'download'}" do
         file pkg_path
         type 'pkg'
-        volumes_dir lazy { "Chef Infra Client #{resolved_pkg_version[:value]}" }
+        volumes_dir lazy { "Chef Infra Client #{resolve_pkg_version.call}" }
         not_if { already_current.call }
         notifies :create, chef_env, :before
         notifies :delete, chef_env, :delayed
@@ -481,7 +486,7 @@ action :install do
   if pkg_version || macos_direct_latest
     ruby_block "verify #{hab_pkg} #{pkg_version || 'downloaded version'} release" do
       block do
-        resolved_version = resolved_pkg_version[:value]
+        resolved_version = resolve_pkg_version.call
         raise "chef_client_updater_enterprise_install: #{new_resource.product_name} #{resolved_version} " \
               "was installed but no #{hab_pkg} #{resolved_version} release with an IDENT file exists under " \
               "#{hab_pkg_root(hab_pkg)}. The migration did not complete; see the migrate-ice log " \
@@ -501,6 +506,21 @@ action :install do
   end unless windows?
 
   unless windows? || hab_binary
+    # Habitat's package binlinks go to /usr/local/bin on macOS, which a fresh
+    # macOS install does not have; `link` does not create parent directories.
+    # Created only when missing, so an existing (e.g. Homebrew-owned) directory
+    # keeps its owner and mode.
+    if platform?('mac_os_x')
+      binlink_dir = chef_client_binlink_dir
+      directory binlink_dir do
+        owner 'root'
+        mode '0755'
+        recursive true
+        not_if { ::File.directory?(binlink_dir) }
+        only_if { hab_pkg_dirs('chef/hab').any? || hab_pkg_dirs('core/hab').any? }
+      end
+    end
+
     link platform?('mac_os_x') ? "#{chef_client_binlink_dir}/hab" : '/bin/hab' do
       to lazy {
         pkg = hab_pkg_dirs('chef/hab').any? ? 'chef/hab' : 'core/hab'

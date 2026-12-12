@@ -369,26 +369,115 @@ describe 'chef_client_updater_enterprise_install' do
       end.to raise_error(RuntimeError, /Chef Commercial Download API returned HTTP 400/)
     end
 
-    it 'resolves a macOS download_url latest version before installing and verifying it' do
-      run = converge_resource(platform: 'mac_os_x', version: '12') do
-        node.automatic['kernel']['machine'] = 'arm64'
-        chef_client_updater_enterprise_install 'chef-ice' do
-          download_url 'https://example.invalid/chef-ice-latest_arm64.dmg'
-          manage_binlinks false
-          update_scheduler_resources false
+    context 'on macOS' do
+      let(:dmg_url) { 'https://example.invalid/chef-ice-19.4.61-1_arm64.dmg' }
+      let(:latest_url) { 'https://example.invalid/chef-ice-latest_arm64.dmg' }
+      let(:dmg_path) { File.join(Chef::Config[:file_cache_path], 'chef-ice-custom.dmg') }
+      let(:release) { "/opt/hab/pkgs/#{hab_pkg}/19.4.61/20260601120000" }
+
+      def mac_install(url, **props)
+        converge_resource(platform: 'mac_os_x', version: '12') do
+          node.automatic['kernel']['machine'] = 'arm64'
+          chef_client_updater_enterprise_install 'chef-ice' do
+            version props[:version] if props[:version]
+            license_key 'abc123'
+            download_url url
+            checksum 'a' * 64 if props[:version]
+            manage_binlinks false
+            update_scheduler_resources false
+          end
         end
       end
 
-      resources = run.resource_collection.all_resources
-      resolve = resources.find { |r| r.to_s == 'ruby_block[resolve chef-ice version from downloaded macOS package]' }
-      package = resources.find { |r| r.resource_name == :dmg_package && r.name == 'chef-ice-download' }
-      verify = resources.find { |r| r.to_s == 'ruby_block[verify chef/chef-infra-client downloaded version release]' }
+      def stub_hab_dirs(dirs)
+        allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:hab_pkg_dirs).and_return(dirs)
+        # Keep the pinned-version early return out of the way; it is covered above.
+        allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:current_installed_version).and_return(nil)
+      end
 
-      expect(resolve).to_not be_nil
-      expect(package).to_not be_nil
-      expect(verify).to_not be_nil
-      expect(resources.index(resolve)).to be < resources.index(package)
-      expect(resources.index(package)).to be < resources.index(verify)
+      it 'skips dmg_package when the pinned release is already present with an IDENT' do
+        stub_hab_dirs([release])
+        pkg = mac_install(dmg_url, version: '19.4.61').find_resource(:dmg_package, 'chef-ice-19.4.61')
+        expect(pkg.should_skip?(:install)).to be_truthy
+      end
+
+      it 'reinstalls when the receipt is registered but the release has no IDENT' do
+        # hab_pkg_dirs only yields releases with a regular IDENT, so an incomplete
+        # release is absent from it even though pkgutil still knows the version.
+        stub_hab_dirs([])
+        allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+          .to receive(:current_native_version).and_return('19.4.61')
+        pkg = mac_install(dmg_url, version: '19.4.61').find_resource(:dmg_package, 'chef-ice-19.4.61')
+        expect(pkg.should_skip?(:install)).to be_falsey
+      end
+
+      it 'resolves a download_url latest version lazily instead of via an unguarded ruby_block' do
+        run = mac_install(latest_url)
+        resources = run.resource_collection.all_resources
+        names = resources.map(&:to_s)
+        package = resources.find { |r| r.resource_name == :dmg_package && r.name == 'chef-ice-download' }
+        verify = resources.find { |r| r.to_s == 'ruby_block[verify chef/chef-infra-client downloaded version release]' }
+
+        expect(names).to_not include('ruby_block[resolve chef-ice version from downloaded macOS package]')
+        expect(package).to_not be_nil
+        expect(resources.index(package)).to be < resources.index(verify)
+      end
+
+      it 'reports nothing to do in steady state and reads the DMG version only once' do
+        run = mac_install(latest_url)
+        allow(::File).to receive(:file?).and_call_original
+        allow(::File).to receive(:file?).with(/chef-ice-custom\.dmg\z/).and_return(true)
+        stub_hab_dirs([release])
+        expect_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+          .to receive(:macos_dmg_package_version).once.and_return('19.4.61')
+
+        package = run.find_resource(:dmg_package, 'chef-ice-download')
+        verify = run.find_resource(:ruby_block, 'verify chef/chef-infra-client downloaded version release')
+        expect(package.should_skip?(:install)).to be_truthy
+        expect(verify.should_skip?(:run)).to be_truthy
+        expect(package.volumes_dir).to eq('Chef Infra Client 19.4.61')
+      end
+
+      it 'installs a direct latest DMG when its version is not yet present' do
+        run = mac_install(latest_url)
+        allow(::File).to receive(:file?).and_call_original
+        allow(::File).to receive(:file?).with(/chef-ice-custom\.dmg\z/).and_return(true)
+        stub_hab_dirs([])
+        allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers)
+          .to receive(:macos_dmg_package_version).and_return('19.4.61')
+
+        expect(run.find_resource(:dmg_package, 'chef-ice-download').should_skip?(:install)).to be_falsey
+      end
+
+      context 'when no hab binary exists yet' do
+        def hab_install_run
+          allow_any_instance_of(ChefClientUpdaterEnterprise::Helpers).to receive(:hab_pkg_dirs) do |_, pkg|
+            pkg == 'chef/hab' ? ['/opt/hab/pkgs/chef/hab/2.0.0/20260101000000'] : []
+          end
+          mac_install(dmg_url, version: '19.4.61')
+        end
+
+        it 'creates /usr/local/bin (root, 0755) before linking hab into it' do
+          run = hab_install_run
+          names = run.resource_collection.all_resources.map(&:to_s)
+          dir = run.find_resource(:directory, '/usr/local/bin')
+          expect(dir.owner).to eq('root')
+          expect(dir.mode).to eq('0755')
+          expect(names.index('directory[/usr/local/bin]')).to be < names.index('link[/usr/local/bin/hab]')
+        end
+
+        it 'leaves an existing /usr/local/bin alone' do
+          run = hab_install_run
+          allow(::File).to receive(:directory?).and_call_original
+          allow(::File).to receive(:directory?).with('/usr/local/bin').and_return(true)
+          expect(run.find_resource(:directory, '/usr/local/bin').should_skip?(:create)).to be_truthy
+        end
+
+        it 'declares no directory on Linux' do
+          run = linux_install('ubuntu', '24.04', 'https://example.invalid/chef-ice-19.4.61-1_amd64.deb')
+          expect(run.resource_collection.all_resources.map(&:to_s)).to_not include('directory[/usr/local/bin]')
+        end
+      end
     end
 
     it 'requests a stable aarch64 artifact on ARM Linux and passes it to dpkg' do
