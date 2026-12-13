@@ -12,6 +12,11 @@
 
 title 'scheduler-reconvergence verification'
 
+# macOS keeps Habitat under /opt/hab, and a non-interactive SSH shell there has no
+# /usr/local/bin in PATH, so call the binlink by its full path.
+hab_root = os.darwin? ? '/opt/hab' : '/hab'
+chef_client = os.darwin? ? '/usr/local/bin/chef-client' : 'chef-client'
+
 pinned = input('expected_chef_ice_version', value: nil)
 pinned = nil unless pinned.is_a?(String) && !pinned.empty?
 
@@ -19,7 +24,7 @@ installed_versions =
   if os.windows?
     powershell('Get-ChildItem -Name C:\hab\pkgs\chef\chef-infra-client').stdout
   else
-    command('ls -1 /hab/pkgs/chef/chef-infra-client').stdout
+    command("ls -1 #{hab_root}/pkgs/chef/chef-infra-client").stdout
   end.split("\n").map(&:strip).grep(/\A\d+(\.\d+)*\z/)
 
 expected_version = pinned || installed_versions.max_by { |v| Gem::Version.new(v) }
@@ -29,7 +34,7 @@ describe 'installed chef-infra-client Habitat versions' do
   it { should_not be_empty }
 end
 
-describe command('chef-client --version') do
+describe command("#{chef_client} --version") do
   its('exit_status') { should eq 0 }
   its('stdout') { should match(/Chef Infra Client/) }
   its('stdout') { should include(expected_version) } if expected_version
@@ -43,18 +48,34 @@ if os.linux?
     it { should exist }
     its('content') { should match(versioned_path_regex) } if expected_version
     its('content') { should_not match(%r{/opt/chef/}) }
-    its('content') { should_not match(%r{/usr/bin/chef-client}) }
+    # Reject only the standalone launcher; the versioned Habitat path legitimately ends in /bin/chef-client.
+    its('content') { should_not match(%r{(?<![\w./-])/(?:usr/)?bin/chef-client\b}) }
   end
 
   describe file('/etc/systemd/system/chef-client.service') do
     it { should exist }
     its('content') { should match(versioned_path_regex) } if expected_version
     its('content') { should_not match(%r{/opt/chef/}) }
-    its('content') { should_not match(%r{/usr/bin/chef-client}) }
+    # Reject only the standalone launcher; the versioned Habitat path legitimately ends in /bin/chef-client.
+    its('content') { should_not match(%r{(?<![\w./-])/(?:usr/)?bin/chef-client\b}) }
   end
 
   describe file('/etc/systemd/system/chef-client.timer') do
     it { should exist }
+  end
+end
+
+if os.darwin?
+  # chef_client_launchd writes the command into the daemon's plist.
+  describe file('/Library/LaunchDaemons/com.chef.chef-client.plist') do
+    it { should exist }
+    if expected_version
+      its('content') do
+        should match(%r{/opt/hab/pkgs/chef/chef-infra-client/#{Regexp.escape(expected_version)}/\d+/bin/chef-client})
+      end
+    end
+    its('content') { should_not match(%r{/opt/chef/}) }
+    its('content') { should_not match(%r{/usr/local/bin/chef-client}) }
   end
 end
 

@@ -12,15 +12,18 @@ concurrency:
 env:
   HAB_LICENSE: accept-no-persist
   CHEF_LICENSE: accept-no-persist
-  CHEF_LICENSE_KEY: ${{ vars.CHEF_LICENSE_KEY }}
+  CHEF_LICENSE_KEY: ${{ secrets.CHEF_LICENSE_KEY }}
 
 jobs:
   dokken:
     env:
       KITCHEN_LOCAL_YAML: kitchen.dokken.yml
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
+        runner:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
         os:
           - almalinux-9
           - almalinux-10
@@ -41,10 +44,67 @@ jobs:
       - name: Install Chef
         uses: actionshub/chef-install@main
         with:
-          license: ${{ vars.CHEF_LICENSE_KEY }}
+          license: ${{ secrets.CHEF_LICENSE_KEY }}
           chefDownloadUrl: chefdownload-commercial.chef.io
           project: chef-workstation-enterprise
-          version: latest
+      - name: Create the Kitchen instance (multi-version baseline target)
+        if: matrix.suite == 'multi-version'
+        run: |
+          kitchen create ${{ matrix.suite }}-${{ matrix.os }}
+      - name: Install the Habitat CLI on the runner (multi-version baseline)
+        # The installer fetches chef/hab from Habitat Builder, which needs the token.
+        if: matrix.suite == 'multi-version'
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); Habitat Builder will likely refuse chef/hab"
+            unset HAB_AUTH_TOKEN
+          fi
+          curl -fsSL https://raw.githubusercontent.com/habitat-sh/habitat/main/components/hab/install.sh |
+            sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE bash
+          hab --version
+      - name: Download the multi-version baseline from Habitat Builder
+        # The only step of this job that sees HAB_AUTH_TOKEN. It only downloads: the
+        # package and its dependencies land in a directory that the next step copies
+        # into the container, so the token never reaches the Kitchen target.
+        if: matrix.suite == 'multi-version'
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); downloading the public Habitat packages anonymously"
+            unset HAB_AUTH_TOKEN
+          fi
+          target="$(uname -m)-linux"
+          hab pkg download chef/chef-infra-client/19.4.46 --channel stable --target "$target" \
+            --download-directory "${RUNNER_TEMP}/hab-baseline" --verify
+          ls "${RUNNER_TEMP}/hab-baseline/artifacts" | grep -E '^chef-chef-infra-client-19\.4\.46-'
+      - name: Install the multi-version baseline into the container
+        if: matrix.suite == 'multi-version'
+        run: |
+          set -euo pipefail
+          instance="${{ matrix.suite }}-${{ matrix.os }}"
+          container="$(docker ps --format '{{.Names}}' | grep -m1 "${instance}$")"
+          test -n "$container" || { echo "::error::Dokken container not found for $instance"; exit 1; }
+          # The static hab binary is borrowed from the runner only for this step and removed
+          # afterwards; the offline install reads the artifacts downloaded above.
+          docker exec "$container" mkdir -p /hab/cache /tmp/hab-baseline
+          docker cp "${RUNNER_TEMP}/hab-baseline/artifacts" "$container:/hab/cache/artifacts"
+          docker cp "${RUNNER_TEMP}/hab-baseline/keys" "$container:/hab/cache/keys"
+          docker cp -L "$(command -v hab)" "$container:/usr/local/bin/hab"
+          # The package's install hook installs core/busybox-static from Builder, which would need
+          # the token inside the container, so the hook is skipped (the baseline only has to exist
+          # on disk) and the exact release that was downloaded is installed from the cache.
+          artifact="$(ls "${RUNNER_TEMP}/hab-baseline/artifacts" | grep -E '^chef-chef-infra-client-19\.4\.46-[0-9]+-')"
+          ident="$(echo "$artifact" | sed -E 's|^chef-chef-infra-client-([0-9.]+)-([0-9]+)-.*|chef/chef-infra-client/\1/\2|')"
+          echo "Installing $ident"
+          docker exec -e HAB_LICENSE=accept-no-persist "$container" \
+            /usr/local/bin/hab pkg install --offline --ignore-install-hook "$ident"
+          docker exec "$container" rm -rf /usr/local/bin/hab /tmp/hab-baseline
+          docker exec "$container" sh -c 'ls -d /hab/pkgs/chef/chef-infra-client/19.4.46/*/ && test -f /hab/pkgs/chef/chef-infra-client/19.4.46/*/IDENT'
       - name: Kitchen Converge
         run: |
           kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
@@ -54,7 +114,7 @@ jobs:
         # /opt/chef/bin/chef-client`), regardless of what the first converge
         # installed — so it can never validate real second-run idempotency
         # here. Instead, this step invokes the cookbook's own stable binlink
-        # (`/usr/bin/chef-client`, resolved to confirm it's Habitat-backed)
+        # (`/bin/chef-client`, resolved to confirm it's Habitat-backed)
         # directly — exactly as the next scheduled/manual run would — and
         # requires that single second run to be fully idempotent
         # (`0/N resources updated`). Uniform for every suite except
@@ -68,7 +128,7 @@ jobs:
           container="$(docker ps --format '{{.Names}}' | grep -m1 "${instance}$")"
           test -n "$container" || { echo "::error::Dokken container not found for $instance"; exit 1; }
 
-          binlink=/usr/bin/chef-client
+          binlink=/bin/chef-client
           resolved="$(docker exec "$container" readlink -f "$binlink")"
           case "$resolved" in
             /hab/pkgs/chef/chef-infra-client/*/bin/chef-client) ;;
@@ -79,12 +139,12 @@ jobs:
           docker exec \
             -e CHEF_LICENSE=accept-no-persist \
             -e HAB_LICENSE=accept-no-persist \
-            -e CHEF_LICENSE_KEY="${{ vars.CHEF_LICENSE_KEY }}" \
+            -e CHEF_LICENSE_KEY \
             "$container" sh -c '
               export TEST_KITCHEN=1 IS_KITCHEN=true
               root=/tmp/kitchen
               [ -f /opt/kitchen/client.rb ] && root=/opt/kitchen
-              exec /usr/bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"
+              exec /bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"
             ' >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
 
           if ! grep -qE 'Infra Phase complete, 0/[1-9][0-9]* resources updated' "$log"; then
@@ -101,7 +161,6 @@ jobs:
       KITCHEN_LOCAL_YAML: kitchen.proxy.yml
       machine_port: 22
       machine_user: test_user
-      machine_pass: Pass@word1
 
     runs-on: ubuntu-latest
     strategy:
@@ -111,6 +170,7 @@ jobs:
         suite:
           - default
           - preserve-omnibus
+          - multi-version
           - scheduler-fix
           - scheduler-reconvergence
           - remove-omnibus
@@ -119,22 +179,82 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v7
-      - name: Install Chef
-        uses: actionshub/chef-install@main
-        with:
-          license: ${{ vars.CHEF_LICENSE_KEY }}
-          chefDownloadUrl: chefdownload-commercial.chef.io
-          project: chef-workstation-enterprise
-          version: latest
       - name: Setup Machine
+        # The converge target is this runner itself. Kitchen's SSH transport logs in
+        # as a throwaway user with an ephemeral key pair (no password) generated
+        # here for this job only.
         run: |
+          set -euo pipefail
           sudo apt-get update -y
           sudo apt-get install -y openssh-server
           sudo systemctl enable --now ssh
-          sudo useradd -m -s /bin/bash ${{ env.machine_user }}
-          echo "${{ env.machine_user }}:${{ env.machine_pass }}" | sudo chpasswd
-          sudo usermod -aG sudo ${{ env.machine_user }}
+          sudo useradd -m -s /bin/bash "${{ env.machine_user }}"
+          # '*' (unlike the '!' of a locked account) lets sshd accept key logins
+          # for a user that has no password.
+          sudo usermod -p '*' "${{ env.machine_user }}"
+          sudo usermod -aG sudo "${{ env.machine_user }}"
           echo "${{ env.machine_user }} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/${{ env.machine_user }}
+          key="${RUNNER_TEMP}/kitchen_ssh_key"
+          ssh-keygen -q -t ed25519 -N '' -C kitchen-ci -f "$key"
+          sudo install -d -m 700 -o "${{ env.machine_user }}" -g "${{ env.machine_user }}" "/home/${{ env.machine_user }}/.ssh"
+          sudo install -m 600 -o "${{ env.machine_user }}" -g "${{ env.machine_user }}" "$key.pub" "/home/${{ env.machine_user }}/.ssh/authorized_keys"
+          echo "machine_key=$key" >> "$GITHUB_ENV"
+          ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -p ${{ env.machine_port }} "${{ env.machine_user }}@localhost" 'sudo -n true && echo "ssh key login ok"'
+      - name: Install the Habitat CLI
+        # The installer fetches chef/hab from Habitat Builder, which needs the token.
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); Habitat Builder will likely refuse chef/hab"
+            unset HAB_AUTH_TOKEN
+          fi
+          curl -fsSL https://raw.githubusercontent.com/habitat-sh/habitat/main/components/hab/install.sh |
+            sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE bash
+          hab --version
+      - name: Install Test Kitchen from Habitat
+        # chef-workstation-enterprise (which provides Kitchen) conflicts with the chef-ice
+        # package this job installs on the runner, so Kitchen comes from the Habitat package
+        # instead. Both packages are only published in the `current` channel. The Habitat Builder token is
+        # scoped to this step and is not exported to Kitchen or to the converge target.
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); installing the public Habitat packages anonymously"
+            unset HAB_AUTH_TOKEN
+          fi
+          sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE \
+            hab pkg install --channel current --binlink --force chef/chef-test-kitchen-enterprise chef/chef-cli
+          kitchen version
+          # The Policyfile provisioner shells out to the chef-cli executable, which the Kitchen
+          # package does not provide, so its companion package is installed as well.
+          chef-cli --version
+          # Prove the pieces the suites use are inside the package: the Policyfile provisioner
+          # (chef-cli / kitchen-chef-enterprise), the InSpec verifier, the proxy driver and the
+          # SSH transport.
+          gems="$(hab pkg exec chef/chef-test-kitchen-enterprise gem list 2>/dev/null)"
+          echo "$gems" | grep -E '^(test-kitchen|kitchen-chef-enterprise|kitchen-inspec|chef-cli|inspec-core|train-core|net-ssh) '
+          for gem in test-kitchen kitchen-chef-enterprise kitchen-inspec chef-cli inspec-core net-ssh; do
+            echo "$gems" | grep -q "^$gem " || { echo "::error::$gem is missing from chef/chef-test-kitchen-enterprise"; exit 1; }
+          done
+          kitchen list
+      - name: Install the multi-version baseline (Habitat)
+        if: matrix.suite == 'multi-version'
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); installing the public Habitat package anonymously"
+            unset HAB_AUTH_TOKEN
+          fi
+          sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE \
+            hab pkg install --channel stable chef/chef-infra-client/19.4.46
+          ls -d /hab/pkgs/chef/chef-infra-client/19.4.46/*/IDENT
       - name: Kitchen Converge
         run: |
           kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
@@ -144,7 +264,7 @@ jobs:
           set -euo pipefail
 
           instance="${{ matrix.suite }}-${{ matrix.os }}"
-          binlink=/usr/bin/chef-client
+          binlink=/bin/chef-client
           resolved="$(readlink -f "$binlink")"
           case "$resolved" in
             /hab/pkgs/chef/chef-infra-client/*/bin/chef-client) ;;
@@ -152,7 +272,7 @@ jobs:
           esac
 
           log="${RUNNER_TEMP}/idempotency-${instance}.log"
-          cmd='export CHEF_LICENSE=accept-no-persist; export HAB_LICENSE=accept-no-persist; export CHEF_LICENSE_KEY="'"${{ vars.CHEF_LICENSE_KEY }}"'"; export TEST_KITCHEN=1; export IS_KITCHEN=true; root=/tmp/kitchen; [ -f /opt/kitchen/client.rb ] && root=/opt/kitchen; sudo -E /usr/bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"'
+          cmd='export CHEF_LICENSE=accept-no-persist; export HAB_LICENSE=accept-no-persist; export CHEF_LICENSE_KEY="'"$CHEF_LICENSE_KEY"'"; export TEST_KITCHEN=1; export IS_KITCHEN=true; root=/tmp/kitchen; [ -f /opt/kitchen/client.rb ] && root=/opt/kitchen; sudo -E /bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"'
           kitchen exec "$instance" -c "$cmd" >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
 
           if ! grep -qE 'Infra Phase complete, 0/[1-9][0-9]* resources updated' "$log"; then
@@ -164,86 +284,18 @@ jobs:
         run: |
           kitchen verify ${{ matrix.suite }}-${{ matrix.os }}
 
-  # macos:
-  #   # chef-ice installers for macOS are not published yet (coming soon).
-  #   # This job is scaffolded now so it can be enabled with minimal changes
-  #   # once the Commercial Download API serves a mac_os_x artifact for
-  #   # chef-ice — see the "Do not add a platform..." note in AGENTS.md.
-  #   env:
-  #     KITCHEN_LOCAL_YAML: kitchen.proxy.yml
-  #     machine_port: 22
-  #     machine_user: test_user
-  #     machine_pass: Pass@word1
-  #
-  #   runs-on: macos-latest
-  #   strategy:
-  #     matrix:
-  #       os:
-  #         - localhost
-  #       suite:
-  #         - default
-  #         - preserve-omnibus
-  #         - multi-version
-  #         - scheduler-fix
-  #         - scheduler-reconvergence
-  #         - remove-omnibus
-  #     fail-fast: false
-  #
-  #   steps:
-  #     - name: Check out code
-  #       uses: actions/checkout@v7
-  #     - name: Install Chef
-  #       uses: actionshub/chef-install@main
-  #       with:
-  #         license: ${{ vars.CHEF_LICENSE_KEY }}
-  #         chefDownloadUrl: chefdownload-commercial.chef.io
-  #         project: chef-workstation-enterprise
-  #         version: latest
-  #     - name: Setup Machine
-  #       run: |
-  #         sudo systemsetup -setremotelogin on
-  #         sudo sysadminctl -addUser ${{ env.machine_user }} -password ${{ env.machine_pass }} -admin
-  #     - name: Kitchen Converge
-  #       run: |
-  #         kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
-  #     - name: Habitat-backed second run (idempotency check)
-  #       if: matrix.suite != 'multi-version'
-  #       run: |
-  #         set -euo pipefail
-  #
-  #         instance="${{ matrix.suite }}-${{ matrix.os }}"
-  #         binlink=/usr/local/bin/chef-client
-  #         resolved="$(readlink -f "$binlink")"
-  #         case "$resolved" in
-  #           /hab/pkgs/chef/chef-infra-client/*/bin/chef-client) ;;
-  #           *) echo "::error::$binlink is not Habitat-backed: $resolved"; exit 1 ;;
-  #         esac
-  #
-  #         log="${RUNNER_TEMP}/idempotency-${instance}.log"
-  #         cmd='export CHEF_LICENSE=accept-no-persist; export HAB_LICENSE=accept-no-persist; export CHEF_LICENSE_KEY="'"${{ vars.CHEF_LICENSE_KEY }}"'"; export TEST_KITCHEN=1; export IS_KITCHEN=true; root=/tmp/kitchen; [ -f /opt/kitchen/client.rb ] && root=/opt/kitchen; /usr/local/bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"'
-  #         kitchen exec "$instance" -c "$cmd" >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
-  #
-  #         if ! grep -qE 'Infra Phase complete, 0/[1-9][0-9]* resources updated' "$log"; then
-  #           echo "::error::Habitat-backed second run of $instance was not idempotent"
-  #           cat "$log"
-  #           exit 1
-  #         fi
-  #     - name: Kitchen Verify
-  #       run: |
-  #         kitchen verify ${{ matrix.suite }}-${{ matrix.os }}
-
-  windows:
+  macos:
     env:
       KITCHEN_LOCAL_YAML: kitchen.proxy.yml
-      machine_port: 5985
+      machine_port: 22
       machine_user: test_user
       machine_pass: Pass@word1
 
-    runs-on: windows-latest
+    runs-on: macos-latest
     strategy:
       matrix:
         os:
-          - windows-latest
+          - macos-latest
         suite:
           - default
           - preserve-omnibus
@@ -259,10 +311,134 @@ jobs:
       - name: Install Chef
         uses: actionshub/chef-install@main
         with:
-          license: ${{ vars.CHEF_LICENSE_KEY }}
+          license: ${{ secrets.CHEF_LICENSE_KEY }}
           chefDownloadUrl: chefdownload-commercial.chef.io
           project: chef-workstation-enterprise
-          version: latest
+      - name: Setup Machine
+        # `systemsetup -setremotelogin on` needs Full Disk Access, so sshd is
+        # loaded through launchctl instead. It is inetd-style, so each connection
+        # reads the current config and no restart is needed.
+        run: |
+          set -euo pipefail
+          sudo sysadminctl -addUser ${{ env.machine_user }} -password '${{ env.machine_pass }}' -admin -home /Users/${{ env.machine_user }}
+          sudo createhomedir -c -u ${{ env.machine_user }} >/dev/null
+          echo "${{ env.machine_user }} ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/${{ env.machine_user }}
+          # Remote Login can be limited to members of com.apple.access_ssh.
+          sudo dseditgroup -o edit -a ${{ env.machine_user }} -t user com.apple.access_ssh 2>/dev/null || true
+          sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
+          for _ in $(seq 1 30); do nc -z localhost 22 && break; sleep 1; done
+          nc -z localhost 22 || { echo "::error::sshd is not listening on port 22"; exit 1; }
+      - name: Install the multi-version baseline (Habitat)
+        # The runner's Chef Workstation already depends on a chef-infra-client 19.4.46
+        # release. When Builder's stable 19.4.46 is that same release this is a no-op, and
+        # cleanup must then keep it; the verifier asserts either outcome from the DEPS files.
+        if: matrix.suite == 'multi-version'
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HAB_AUTH_TOKEN:-}" ]; then
+            echo "::notice::HAB_AUTH_TOKEN is empty (fork pull request); installing the public Habitat package anonymously"
+            unset HAB_AUTH_TOKEN
+          fi
+          hab=/usr/local/bin/hab
+          [ -x "$hab" ] || hab=/opt/hab/bin/hab
+          ls -d /opt/hab/pkgs/chef/chef-infra-client/*/* || true
+          sudo --preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE "$hab" pkg install --channel stable chef/chef-infra-client/19.4.46
+          ls -d /opt/hab/pkgs/chef/chef-infra-client/19.4.46/*/IDENT
+          grep -lE '^chef/chef-infra-client/19\.4\.46/' /opt/hab/pkgs/*/*/*/*/DEPS /opt/hab/pkgs/*/*/*/*/TDEPS 2>/dev/null || true
+      - name: Kitchen Converge
+        run: |
+          kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
+      - name: Habitat-backed second run (idempotency check)
+        # Same check as the ubuntu job, against the macOS binlink
+        # (/usr/local/bin) and Habitat root (/opt/hab). The command uses the full
+        # binlink path because a non-interactive SSH shell on macOS has no
+        # /usr/local/bin in PATH.
+        run: |
+          set -euo pipefail
+
+          instance="${{ matrix.suite }}-${{ matrix.os }}"
+          binlink=/usr/local/bin/chef-client
+          resolved="$(readlink -f "$binlink")"
+          case "$resolved" in
+            /opt/hab/pkgs/chef/chef-infra-client/*/bin/chef-client) ;;
+            *) echo "::error::$binlink is not Habitat-backed: $resolved"; exit 1 ;;
+          esac
+
+          log="${RUNNER_TEMP}/idempotency-${instance}.log"
+          # Workaround for a chef-ice macOS packaging bug (see AGENTS.md): the Habitat
+          # Ruby behind /usr/local/bin/chef-client has OpenSSL's default CA bundle
+          # compiled in as a core/openssl path that does not exist on disk, and the
+          # binstub sets no SSL_CERT_FILE, so every HTTPS call fails with "unable to
+          # get local issuer certificate". Point it at the core/cacerts bundle named
+          # by the installed release's own RUNTIME_ENVIRONMENT. Certificate
+          # verification stays on; the run fails loudly if the bundle is missing.
+          ca_fix='rel="$(dirname "$(dirname "$(readlink -f /usr/local/bin/chef-client)")")"; f="$(sed -n "s/^SSL_CERT_FILE=//p" "$rel/RUNTIME_ENVIRONMENT" | tr -d \")"; test -f "$f" || { echo "SSL_CERT_FILE from $rel/RUNTIME_ENVIRONMENT is missing: $f" >&2; exit 1; }; export SSL_CERT_FILE="$f"'
+          cmd='export CHEF_LICENSE=accept-no-persist; export HAB_LICENSE=accept-no-persist; export CHEF_LICENSE_KEY="'"$CHEF_LICENSE_KEY"'"; export TEST_KITCHEN=1; export IS_KITCHEN=true; '"$ca_fix"'; root=/tmp/kitchen; sudo -E /usr/local/bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"'
+          kitchen exec "$instance" -c "$cmd" >"$log" 2>&1 || { echo "::error::Habitat-backed second run of $instance failed"; cat "$log"; exit 1; }
+
+          if ! grep -qE 'Infra Phase complete, 0/[1-9][0-9]* resources updated' "$log"; then
+            echo "::error::Habitat-backed second run of $instance was not idempotent"
+            cat "$log"
+            exit 1
+          fi
+      - name: Kitchen Verify
+        run: |
+          kitchen verify ${{ matrix.suite }}-${{ matrix.os }}
+
+  windows:
+    env:
+      KITCHEN_LOCAL_YAML: kitchen.proxy.yml
+      machine_port: 5985
+      machine_user: test_user
+      machine_pass: Pass@word1
+
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - windows-latest
+          - windows-11-arm
+        suite:
+          - default
+          - preserve-omnibus
+          - multi-version
+          - scheduler-fix
+          - scheduler-reconvergence
+          - remove-omnibus
+        exclude:
+          # Remove when stable native ARM64 chef-ice, Workstation, and Chef 18 are available.
+          - os: windows-11-arm
+      fail-fast: false
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+      - name: Install Chef
+        if: matrix.os == 'windows-latest'
+        uses: actionshub/chef-install@main
+        with:
+          license: ${{ secrets.CHEF_LICENSE_KEY }}
+          chefDownloadUrl: chefdownload-commercial.chef.io
+          project: chef-workstation-enterprise
+      - name: Install Chef Workstation (ARM64)
+        # The upstream Windows install script treats all 64-bit hosts as x86_64.
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $key = [uri]::EscapeDataString($env:CHEF_LICENSE_KEY)
+          $uri = "https://chefdownload-commercial.chef.io/stable/chef-workstation-enterprise/metadata?p=windows&m=aarch64&v=latest&direct=true&license_id=$key"
+          $meta = Invoke-RestMethod -Uri $uri
+          $msi = Join-Path $env:RUNNER_TEMP 'chef-workstation-enterprise-arm64.msi'
+          Invoke-WebRequest -Uri $meta.url -OutFile $msi
+          if ((Get-FileHash -Path $msi -Algorithm SHA256).Hash -ne $meta.sha256) {
+            throw 'Chef Workstation MSI checksum mismatch'
+          }
+          $p = Start-Process msiexec.exe -ArgumentList "/qn /norestart /i `"$msi`" TARGETDIR=C:\" -Wait -PassThru
+          if ($p.ExitCode -notin 0, 3010) { throw "Chef Workstation install failed with exit code $($p.ExitCode)" }
       - name: Enable long paths on Windows
         if: runner.os == 'Windows'
         run: |
@@ -285,11 +461,31 @@ jobs:
         run: |
           New-Item -Path "HKLM:\Software\Policies\Microsoft\Windows\Installer" -Force | Out-Null
           New-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows\Installer" -Name "Logging" -Value "voicewarmupx" -PropertyType String -Force | Out-Null
+      - name: Install the multi-version baseline (Habitat)
+        # See the macOS job: the runner's Chef Workstation may already depend on this release.
+        if: matrix.suite == 'multi-version'
+        shell: pwsh
+        env:
+          HAB_AUTH_TOKEN: ${{ secrets.HAB_AUTH_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "C:\hab\bin;$env:PATH"
+          if (-not $env:HAB_AUTH_TOKEN) {
+            Write-Host '::notice::HAB_AUTH_TOKEN is empty (fork pull request); installing the public Habitat package anonymously'
+            Remove-Item Env:HAB_AUTH_TOKEN -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem C:\hab\pkgs\chef\chef-infra-client\*\* -Directory | ForEach-Object { $_.FullName }
+          hab pkg install --channel stable chef/chef-infra-client/19.4.46
+          if ($LASTEXITCODE -ne 0) { throw "hab pkg install failed with exit code $LASTEXITCODE" }
+          Get-ChildItem C:\hab\pkgs\chef\chef-infra-client\19.4.46\*\IDENT | ForEach-Object { $_.FullName }
       - name: Kitchen Converge
         run: |
           $env:PATH = "C:\hab\bin;$env:PATH"
           kitchen converge ${{ matrix.suite }}-${{ matrix.os }}
       - name: Habitat-backed second run (idempotency check)
+        # `multi-version` is excluded like on Linux: its recipe installs the older
+        # baseline again on every converge, so it is never idempotent by design.
+        if: matrix.suite != 'multi-version'
         # A second top-level `kitchen converge` re-bootstraps via the
         # provisioner's own omnibus chef-client (`product_name: chef`,
         # `product_version: "18"`) regardless of what the first converge
@@ -307,11 +503,6 @@ jobs:
         # too — on Windows the cookbook points schedules at the same
         # `C:\hab\bin\chef-client.bat` shim Chef core's own chef_binary_path
         # default resolves to, so the task no longer flips on every converge.
-        #
-        # Only `multi-version` is excluded: it installs a different Habitat
-        # version on every converge and is never idempotent by design (the Linux
-        # job excludes it for the same reason).
-        if: matrix.suite != 'multi-version'
         shell: pwsh
         run: |
           $env:PATH = "C:\hab\bin;$env:PATH"
@@ -322,7 +513,7 @@ jobs:
           # exactly as the Linux job passes them via `docker exec -e`. Without
           # them chef-client stops at an interactive "Do you accept the 1
           # product license? [yes/No/quit]" prompt for Habitat and exits 1.
-          $prefix = "`$env:CHEF_LICENSE='accept-no-persist'; `$env:HAB_LICENSE='accept-no-persist'; `$env:CHEF_LICENSE_KEY='${{ vars.CHEF_LICENSE_KEY }}'; `$env:TEST_KITCHEN='1'; `$env:IS_KITCHEN='true'; "
+          $prefix = "`$env:CHEF_LICENSE='accept-no-persist'; `$env:HAB_LICENSE='accept-no-persist'; `$env:CHEF_LICENSE_KEY='$($env:CHEF_LICENSE_KEY)'; `$env:TEST_KITCHEN='1'; `$env:IS_KITCHEN='true'; "
           $cmd = $prefix + 'C:\hab\bin\chef-client.bat --local-mode --config $env:TEMP\kitchen\client.rb --json-attributes $env:TEMP\kitchen\dna.json'
           kitchen exec ${{ matrix.suite }}-${{ matrix.os }} -c $cmd 2>&1 | Tee-Object -FilePath $logPath
           if ($LASTEXITCODE -ne 0) {

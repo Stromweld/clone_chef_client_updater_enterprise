@@ -23,6 +23,9 @@ require 'json'
 require 'uri'
 require 'socket'
 require 'timeout'
+require 'tmpdir'
+require 'rexml/document'
+require 'openssl'
 
 module ChefClientUpdaterEnterprise
   module Helpers
@@ -41,9 +44,9 @@ module ChefClientUpdaterEnterprise
       'opensuse' => 'sles',
     }.freeze
 
-    # only ones this cookbook knows how to install. Used both to derive the local
-    # staging filename from a download URL and to decide whether a URL is a direct
-    # artifact link (as opposed to the API's `/download` handler URL).
+    # Package file extensions this cookbook knows how to install. Used to derive the
+    # local staging filename from a download URL; a URL whose path ends in none of
+    # these (e.g. the API's `/download` handler URL) is rejected by install.
     PACKAGE_EXTENSIONS = %w(rpm deb msi dmg pkg).freeze
 
     # Transient failures worth retrying when talking to the Download API.
@@ -56,16 +59,79 @@ module ChefClientUpdaterEnterprise
       Timeout::Error,
     ].freeze
 
-    # Value passed as the `TARGETDIR` MSI property when installing chef-ice on
-    # Windows. MSI directory properties are required to carry a trailing
-    # backslash, and this MUST agree with the `C:\hab` root assumed by
-    # #hab_pkg_root and #chef_client_binlink_dir.
-    #
-    # Only chef-ice 19.3.15 and newer set TARGETDIR themselves (via a
-    # `SetTARGETDIR = [WindowsVolume]` custom action). On older MSIs Windows
-    # Installer resolves it from ROOTDRIVE — the fixed drive with the most free
-    # space — which is not necessarily the Windows volume.
-    WINDOWS_MSI_TARGETDIR = 'C:\\'
+    # Settings file read (parsed, never sourced) and then deleted by the chef-ice
+    # rpm/deb/dmg post-install script. Must be root-owned and not group/world writable.
+    CHEF_ENV_FILE = '/tmp/chef_env'
+
+    # macOS pkgutil receipt ids per native package name. Receipt ids are not derived
+    # from the package name: chef-ice's DMG registers `io.chef.chef-ice.core`
+    # (build-infra-dmg.sh --identifier) and omnibus Chef registers
+    # `com.getchef.pkg.chef` (`com.chef.chef` kept as a legacy fallback).
+    MACOS_PKG_RECEIPTS = {
+      'chef-ice' => %w(io.chef.chef-ice.core),
+      'chef' => %w(com.getchef.pkg.chef com.chef.chef),
+    }.freeze
+
+    # Receipt ids to try for a native package name on macOS.
+    def macos_pkg_receipts(pkg_name)
+      MACOS_PKG_RECEIPTS.fetch(pkg_name) { ["com.chef.#{pkg_name}"] }
+    end
+
+    # Symlinks directly in `dir` that point into `omnibus_dir`. The macOS omnibus
+    # pkg links its binaries into /usr/local/bin and nothing removes them when the
+    # package is forgotten, so they dangle once /opt/chef is deleted.
+    def legacy_omnibus_symlinks(dir, omnibus_dir)
+      return [] unless ::File.directory?(dir)
+
+      prefix = "#{omnibus_dir}/"
+      ::Dir.children(dir).sort.map { |entry| ::File.join(dir, entry) }.select do |path|
+        ::File.symlink?(path) && ::File.readlink(path).start_with?(prefix)
+      end
+    end
+
+    # Reads chef-ice's concrete version from PackageInfo inside a downloaded DMG.
+    # Only the package metadata is expanded; the payload is never installed.
+    def macos_dmg_package_version(dmg_path)
+      ::Dir.mktmpdir('chef-ice-package-') do |tmpdir|
+        mountpoint = ::File.join(tmpdir, 'mount')
+        expanded = ::File.join(tmpdir, 'expanded')
+        ::Dir.mkdir(mountpoint)
+        attached = false
+        begin
+          shell_out_macos_package!('/usr/bin/hdiutil', 'attach', dmg_path,
+                                   '-nobrowse', '-readonly', '-mountpoint', mountpoint)
+          attached = true
+
+          packages = ::Dir.glob(::File.join(mountpoint, '*.pkg'))
+          unless packages.one?
+            raise Chef::Exceptions::ValidationFailed,
+                  'chef_client_updater_enterprise_install: the macOS DMG must contain exactly one .pkg.'
+          end
+
+          shell_out_macos_package!('/usr/sbin/pkgutil', '--expand', packages.first, expanded)
+          package_infos = ::Dir.glob(::File.join(expanded, '**', 'PackageInfo'))
+          versions = package_infos.filter_map do |path|
+            info = REXML::Document.new(::File.read(path)).root
+            info.attributes['version'] if info.name == 'pkg-info' && info.attributes['identifier'] == 'io.chef.chef-ice.core'
+          end.uniq
+
+          unless versions.one?
+            raise Chef::Exceptions::ValidationFailed,
+                  'chef_client_updater_enterprise_install: could not find a unique chef-ice version in the macOS DMG PackageInfo.'
+          end
+
+          versions.first
+        ensure
+          shell_out_macos_package!('/usr/bin/hdiutil', 'detach', mountpoint) if attached
+        end
+      end
+    end
+
+    def shell_out_macos_package!(*command)
+      shellout = Mixlib::ShellOut.new(*command, timeout: 120)
+      shellout.run_command
+      shellout.error!
+    end
 
     # Returns the full path to the hab binary, or nil if not found.
     def hab_binary
@@ -80,7 +146,8 @@ module ChefClientUpdaterEnterprise
         return
       end
 
-      candidates = ['/hab/bin/hab', '/bin/hab', '/usr/bin/hab', '/usr/local/bin/hab']
+      # /opt/hab/bin/hab is the macOS equivalent of /hab/bin/hab (the root volume is read-only).
+      candidates = ['/hab/bin/hab', '/opt/hab/bin/hab', '/bin/hab', '/usr/bin/hab', '/usr/local/bin/hab']
 
       candidates.each do |path|
         return path if ::File.executable?(path)
@@ -91,14 +158,61 @@ module ChefClientUpdaterEnterprise
     # Environment hash that accepts the Habitat license non-interactively.
     # Prevents hab CLI commands from blocking on an interactive prompt.
     def hab_env
-      { 'HAB_LICENSE' => 'accept-no-persist' }
+      env = { 'HAB_LICENSE' => 'accept-no-persist' }
+      env['FS_ROOT'] = windows_fs_root if windows?
+      env
+    end
+
+    # Reads a Machine-scoped environment variable straight from the registry, or nil
+    # when it is not set or the registry is unavailable. LoadError is a ScriptError,
+    # not a StandardError, so it is named explicitly: a missing win32/registry must
+    # not abort the converge. Callers decide their own fallback (e.g. ENV).
+    def windows_machine_env(name)
+      require 'win32/registry'
+      ::Win32::Registry::HKEY_LOCAL_MACHINE.open(
+        'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+      ) { |reg| reg[name] }
+    rescue LoadError, StandardError
+      nil
+    end
+
+    def windows_machine_fs_root
+      windows_machine_env('FS_ROOT')
+    end
+
+    # Habitat uses FS_ROOT, then SystemDrive; hab.exe's location is not its store.
+    def windows_fs_root
+      configured = respond_to?(:new_resource) ? new_resource.windows_target_dir : nil
+      existing = [windows_machine_fs_root, ENV['FS_ROOT']].find { |value| !value.to_s.strip.empty? }
+      normalize = ->(value) { "#{value.tr('/', '\\').sub(/\\+\z/, '')}\\" }
+      system_root = normalize.call(ENV['SystemDrive'] || ENV['SYSTEMDRIVE'] || 'C:')
+      if configured && !existing && ::File.directory?("#{system_root.tr('\\', '/')}hab/pkgs")
+        existing = system_root
+      end
+      if configured && existing && !normalize.call(configured).casecmp?(normalize.call(existing))
+        raise Chef::Exceptions::ValidationFailed,
+              'windows_target_dir must agree with the existing FS_ROOT or Habitat store; relocating Habitat is not supported.'
+      end
+
+      root = configured || existing || ENV['SystemDrive'] || ENV['SYSTEMDRIVE'] || 'C:'
+      unless root.match?(%r{\A[A-Za-z]:(?:[\\/][\w .-]+)*[\\/]?\z}) &&
+             root.tr('\\', '/').split('/').none? { |part| %w(. ..).include?(part) }
+        raise Chef::Exceptions::ValidationFailed, 'Habitat FS_ROOT must be an absolute Windows filesystem path.'
+      end
+      normalize.call(root)
+    end
+
+    def windows_msi_target_option
+      root = windows_fs_root
+      root = "\"#{root}\\\"" if root.include?(' ')
+      "TARGETDIR=#{root}"
     end
 
     # Returns the platform-correct base path for a Habitat package.
     # pkg is in 'origin/name' form, e.g. 'chef/chef-infra-client'.
     def hab_pkg_root(pkg)
       if windows?
-        "C:/hab/pkgs/#{pkg}"
+        "#{windows_fs_root.tr('\\', '/')}hab/pkgs/#{pkg}"
       elsif platform?('mac_os_x')
         "/opt/hab/pkgs/#{pkg}"
       else
@@ -106,18 +220,16 @@ module ChefClientUpdaterEnterprise
       end
     end
 
-    # Returns the platform-correct directory `hab pkg binlink` writes chef-client's
-    # stable, version-independent binstub/symlink into. Shared by
-    # chef_client_updater_enterprise_binlinks (the `--dest` for `hab pkg binlink`) and
-    # chef_client_updater_enterprise_install (whose scheduler resource reconvergence relies
-    # on this path existing) so both stay in agreement on this path.
+    # Returns Habitat's platform-default binlink directory for chef-client. Shared by
+    # chef_client_updater_enterprise_binlinks and chef_client_updater_enterprise_install,
+    # whose scheduler resource reconvergence relies on the binlink being at this path.
     def chef_client_binlink_dir
       if windows?
-        'C:\hab\bin'
+        "#{windows_fs_root}hab\\bin"
       elsif platform?('mac_os_x')
         '/usr/local/bin'
       else
-        '/usr/bin'
+        '/bin'
       end
     end
 
@@ -136,7 +248,7 @@ module ChefClientUpdaterEnterprise
     #
     # On Linux/macOS this is the fully-versioned path *inside* the Habitat package,
     # because the binlink there is a bare symlink at a well-known, mutable location
-    # (/usr/bin/chef-client).
+    # (/bin/chef-client).
     #
     # Windows is deliberately the exception. `hab pkg binlink` does not create a
     # symlink there; it generates a .bat shim whose *contents* name the resolved,
@@ -146,13 +258,7 @@ module ChefClientUpdaterEnterprise
     # for every chef_client_* scheduler resource's chef_binary_path — short-circuits
     # to exactly this shim on Windows.
     def chef_client_hab_binary_path(pkg, version = nil)
-      dirs = hab_pkg_dirs(pkg)
-      target_dir =
-        if version && version != 'latest'
-          dirs.select { |d| hab_dir_version(d) == version }.last
-        else
-          dirs.last
-        end
+      target_dir = hab_pkg_dir_for(pkg, version)
       return unless target_dir
 
       if windows?
@@ -175,31 +281,130 @@ module ChefClientUpdaterEnterprise
     # version/release. Compares on the trailing ORIGIN/NAME/VERSION/RELEASE ident
     # rather than the whole string so the drive/root prefix and separator style the
     # shim happens to use are irrelevant (hab_pkg_dirs yields forward slashes on
-    # Windows; `hab pkg binlink` writes backslashes).
+    # Windows; `hab pkg binlink` writes backslashes). The ident must stand alone, so
+    # 19.3.15 does not match 19.3.150 and `chef` does not match `xchef`. Shared by
+    # chef_client_hab_binary_path and the binlinks resource's idempotency guard.
     def windows_binlink_targets?(path, target_dir)
       return false unless target_dir
       return false unless ::File.exist?(path)
 
       ident = target_dir.tr('\\', '/').split('/').last(4).join('\\')
-      ::File.read(path).tr('/', '\\').include?(ident)
+      ::File.read(path).tr('/', '\\').match?(/(?<![\w.-])#{Regexp.escape(ident)}(?![\w.-])/)
     rescue Errno::ENOENT
       false
     end
 
-    # Returns a sorted array of VERSION/RELEASE subdirectory paths under hab_pkg_root(pkg).
-    # Sorted by basename (release timestamps are monotonically increasing).
+    # Returns the VERSION/RELEASE subdirectory paths under hab_pkg_root(pkg), oldest
+    # first. This is the ONE place release order is decided: every consumer (install's
+    # early return, hab_pkg_dir_for, binlinks, the scheduler path, cleanup retention)
+    # reads `.last` or filters this list, so none may sort on its own.
+    #
+    # Order is VERSION first, then RELEASE, matching `hab pkg list` (habitat_core's
+    # PackageIdent::by_parts_cmp); see hab_release_sort_key. Release timestamps alone
+    # are not enough: a rebuild of 19.4.46 made after 19.4.46.1 has the newer
+    # timestamp but is still the older version.
     # Returns an empty array if the root directory does not exist.
+    #
+    # Only release directories containing an IDENT file count. A release
+    # directory without IDENT is a partial or failed unpack: it is not treated
+    # as installed (so install retries / fails loudly), and because cleanup
+    # enumerates through here it is never deleted by this cookbook either.
+    # A symlinked IDENT does not count (same rule as migrate-ice's os.Lstat).
     def hab_pkg_dirs(pkg)
       root = hab_pkg_root(pkg)
       return [] unless ::File.directory?(root)
 
-      ::Dir.glob("#{root}/*/*").select { |d| ::File.directory?(d) }.sort_by { |d| ::File.basename(d) }
+      ::Dir.glob("#{root}/*/*")
+           .select { |d| ::File.directory?(d) && regular_ident?(::File.join(d, 'IDENT')) }
+           .sort_by { |d| hab_release_sort_key(d) }
+    end
+
+    # Sort key for a .../VERSION/RELEASE directory: [valid, numbers, plain, extension,
+    # release, version text]. Mirrors habitat_core's version_sort and by_parts_cmp:
+    #
+    # * the version is the first run of digits and dots (the regex is unanchored, as in
+    #   Habitat's split_version) followed by an optional extension; each dot-separated
+    #   number compares numerically (19.4.9 < 19.4.10), and missing trailing numbers
+    #   count as 0 (19.4.46 == 19.4.46.0 < 19.4.46.1);
+    # * on equal numbers a version WITHOUT an extension beats one with it
+    #   (1.0.0 > 1.0.0-alpha1), and two extensions compare as text; a single leading
+    #   '-' is dropped from the extension;
+    # * equal versions fall back to the release, compared as text.
+    #
+    # Habitat treats an unparseable version as "less than" whatever it is compared with,
+    # which is not a total order. Here such a directory gets a leading 0 and so sorts
+    # below every parseable one (never raising and never outranking a real release),
+    # ordered among itself by release. The version text ends the key only so equal
+    # keys stay deterministic. Every key has the same shape and types, so sort_by never
+    # compares across types. Plain Ruby, no Gem::Version: that class
+    # rejects extensions Habitat accepts and ranks them differently.
+    def hab_release_sort_key(dir)
+      version = hab_dir_version(dir).to_s
+      release = ::File.basename(dir)
+      match = version.match(/([\d.]+)(.+)?/)
+      parts = match && match[1].split('.', -1)
+      return [0, [], 0, '', release, version] unless parts&.all? { |part| part.match?(/\A\d+\z/) }
+
+      numbers = parts.map(&:to_i)
+      numbers.pop while numbers.last&.zero?
+      extension = match[2]
+      extension = extension[1..] if extension && extension.length > 1 && extension.start_with?('-')
+      [1, numbers, extension ? 0 : 1, extension.to_s, release, version]
+    end
+
+    # The newest complete release directory of `pkg` for `version`, or nil, where
+    # "newest" is hab_pkg_dirs order (version, then release). A nil or 'latest'
+    # version means the newest release of any version; an explicit version means the
+    # newest release of exactly that version, so a rollback pin is never silently
+    # resolved to a newer release.
+    def hab_pkg_dir_for(pkg, version = nil)
+      dirs = hab_pkg_dirs(pkg)
+      return dirs.last if version.nil? || version == 'latest'
+
+      dirs.select { |d| hab_dir_version(d) == version }.last
     end
 
     # Extracts the VERSION component (second-to-last path segment) from a
     # hab_pkg_dirs-style directory path (.../ORIGIN/NAME/VERSION/RELEASE).
     def hab_dir_version(dir)
       dir.split('/')[-2]
+    end
+
+    # True only for a regular IDENT file; a symlink, directory or missing
+    # path does not count.
+    def regular_ident?(path)
+      !::File.symlink?(path) && ::File.file?(path)
+    end
+
+    # Idents of the OTHER installed Habitat packages (any origin/name) that depend
+    # on `ident` (origin/name/version/release), found by scanning the DEPS and
+    # TDEPS files Habitat writes into every package directory. Habitat refuses to
+    # uninstall a package another installed package depends on ("It is a
+    # dependency of N packages"), so callers use this to skip such releases up
+    # front instead of failing the converge. Pure filesystem reads, so the check
+    # is identical on Linux, macOS and Windows and needs no hab CLI. Like
+    # hab_pkg_dirs, a directory only counts as an installed package when it holds
+    # a regular IDENT file.
+    def hab_pkg_dependents(pkg, ident)
+      pkgs_root = hab_pkg_root(pkg).delete_suffix("/#{pkg}")
+      ::Dir.glob("#{pkgs_root}/*/*/*/*").sort.filter_map do |dir|
+        next unless ::File.directory?(dir) && regular_ident?(::File.join(dir, 'IDENT'))
+
+        owner = dir.delete_prefix("#{pkgs_root}/")
+        next if owner == ident
+
+        owner if %w(DEPS TDEPS).any? { |name| hab_deps_file_lists?(::File.join(dir, name), ident) }
+      end
+    end
+
+    # True when the DEPS/TDEPS file at `path` lists `ident`, one ident per line.
+    # A missing file simply means "no dependencies recorded".
+    def hab_deps_file_lists?(path, ident)
+      return false unless ::File.file?(path)
+
+      ::File.readlines(path).any? { |line| line.strip == ident }
+    rescue Errno::ENOENT
+      false
     end
 
     # Builds the full 'origin/name/version/release' ident string for a directory
@@ -215,29 +420,6 @@ module ChefClientUpdaterEnterprise
       return unless parts.length >= 2
 
       "#{pkg}/#{parts.first}/#{parts[1]}"
-    end
-
-    # Returns the most recently installed Habitat ident for the given package,
-    # or nil if no version is installed.
-    def current_hab_ident(pkg)
-      return unless (hab = hab_binary)
-
-      cmd = Mixlib::ShellOut.new("#{hab} pkg list #{pkg}", environment: hab_env)
-      cmd.run_command
-      return unless cmd.exitstatus.zero?
-
-      lines = cmd.stdout.strip.split("\n").reject(&:empty?)
-      lines.last
-    end
-
-    # Extracts the version component from a hab ident string (origin/name/version/release).
-    # Returns nil if the ident is blank or malformed.
-    def current_hab_version(pkg)
-      ident = current_hab_ident(pkg)
-      return if ident.nil?
-
-      parts = ident.split('/')
-      parts[2]
     end
 
     # Maps Ohai's platform/platform_version to the values sent as the Commercial
@@ -275,26 +457,33 @@ module ChefClientUpdaterEnterprise
       [DOWNLOAD_API_PLATFORM_ALIASES.fetch(platform, platform), node['platform_version']]
     end
 
+    # Ohai normalizes x64 on Windows but older releases pass the WMI SystemType
+    # through unchanged on Windows ARM. The Download API uses aarch64 for ARM64.
+    def download_api_architecture
+      machine = node['kernel']['machine']
+      case machine.to_s.downcase
+      when 'aarch64', 'arm64', 'arm64-based pc'
+        'aarch64'
+      when 'x86_64', 'amd64', 'x64-based pc'
+        'x86_64'
+      else
+        machine
+      end
+    end
+
     # Queries Chef's Commercial Download API `metadata` endpoint and returns a
     # { 'url' =>, 'sha256' =>, 'version' => } Hash for the requested artifact.
     #
-    # This replaces the mixlib-install gem. The gem was only ever used for these
-    # three values, and installing it required vendoring a binary .gem into the
-    # cookbook plus a compile-time `chef_gem` — the latter being what made every
-    # Test Kitchen suite non-idempotent on its first run under a freshly installed
-    # chef-ice (see AGENTS.md "Package Metadata Comes From the Commercial Download
-    # API, Not mixlib-install").
+    # This replaces the mixlib-install gem, which was only used for these three
+    # values (see AGENTS.md "Dependencies").
     #
     # `direct: true` makes the API return the `/files/...` URL, whose path ends in
     # the real .rpm/.deb/.msi filename, instead of the `/download` handler URL.
-    # That matters beyond cosmetics: resources/install.rb only enforces the
-    # advertised sha256 on `remote_file` for URLs with a package extension, so the
-    # handler URL silently downloaded without checksum verification.
+    # install derives the package type from that path (package_extension_from_url)
+    # and fails on a URL it cannot derive one from, so this is required.
     #
-    # `platform_version` is passed through as the API's `pv`, but the API resolves
-    # the closest compatible artifact server-side (chef-ice publishes one artifact
-    # per architecture/package format, so `pv` is effectively ignored for it) —
-    # there is no client-side compatibility-mode fallback to reimplement.
+    # `platform_version` is sent as the API's `pv`, which the API discards (see
+    # #download_api_platform_info).
     def commercial_artifact_metadata(product:, version:, channel:, license_key:,
                                      platform:, platform_version:, architecture:)
       query = {
@@ -348,6 +537,10 @@ module ChefClientUpdaterEnterprise
         end
         raise "Chef Commercial Download API request failed after #{attempt} attempts: " \
               "#{scrub_license_key(e.message, license_key)}"
+      rescue OpenSSL::SSL::SSLError => e
+        raise OpenSSL::SSL::SSLError,
+              'Chef Commercial Download API SSL validation failed: ' \
+              "#{scrub_license_key(e.message, license_key)}"
       rescue Net::HTTPClientException, Net::HTTPFatalError => e
         response = e.respond_to?(:response) ? e.response : nil
         code = response ? response.code.to_s : ''
@@ -361,7 +554,7 @@ module ChefClientUpdaterEnterprise
 
         hint = case code
                when '403' then ' (check that license_key is valid and entitled to this product)'
-               when '400', '404' then ' (check product_name, version, channel and platform)'
+               when '400', '404' then ' (check product_name, version, channel, platform and architecture)'
                else ''
                end
         raise "Chef Commercial Download API returned HTTP #{code}#{hint}: " \
@@ -373,7 +566,9 @@ module ChefClientUpdaterEnterprise
     def scrub_license_key(text, license_key)
       return text.to_s if license_key.nil? || license_key.to_s.empty?
 
-      text.to_s.gsub(license_key.to_s, 'REDACTED')
+      text.to_s
+          .gsub(license_key.to_s, 'REDACTED')
+          .gsub(URI.encode_www_form_component(license_key.to_s), 'REDACTED')
     end
 
     # Extracts the package file extension (without the leading dot) from a download
@@ -386,8 +581,42 @@ module ChefClientUpdaterEnterprise
       nil
     end
 
+    # True when the native package manager records exactly `version` of
+    # pkg_name (rpm's VERSION field; release is not compared).
+    def native_version_installed?(pkg_name, version)
+      !version.nil? && current_native_version(pkg_name) == version
+    end
+
+    # File name Windows Installer recorded for the installed MSI of exactly
+    # `version` (SourceList PackageName), or nil when there is not exactly one
+    # match. A maintenance install is accepted only from a package with that
+    # name; any other name fails SecureRepair with 1603.
+    def windows_msi_package_name(pkg_name, version)
+      return unless windows? && version
+
+      # Single-quoted PowerShell literals: double any embedded quote.
+      ps_name = pkg_name.to_s.gsub("'", "''")
+      ps_ver = version.to_s.gsub("'", "''")
+      script = <<~PS1
+        $paths = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+                 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
+        $codes = @(Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue |
+          Where-Object { $_.DisplayName -like ('*' + [WildcardPattern]::Escape('#{ps_name}') + '*') -and $_.DisplayVersion -eq '#{ps_ver}' -and $_.PSChildName -match '^{[0-9A-Fa-f-]{36}}$' } |
+          ForEach-Object { $_.PSChildName } | Sort-Object -Unique)
+        if ($codes.Count -ne 1) { exit 1 }
+        (New-Object -ComObject WindowsInstaller.Installer).ProductInfo($codes[0], 'PackageName')
+      PS1
+      cmd = Mixlib::ShellOut.new(['powershell.exe', '-NoProfile', '-Command', script], timeout: 30)
+      cmd.run_command
+      return unless cmd.exitstatus.zero?
+
+      name = cmd.stdout.strip
+      name.match?(%r{\A[^\\/:*?"<>|]+\.msi\z}i) ? name : nil
+    end
+
     # Returns the currently installed native package version, or nil if not installed.
-    # Uses platform-appropriate package query tools.
+    # Uses dpkg/rpm on Linux and the Programs and Features registry on Windows. macOS
+    # has no caller (its guard is the Habitat package directory), so it is not queried.
     def current_native_version(pkg_name)
       if platform_family?('debian')
         cmd = Mixlib::ShellOut.new("dpkg-query -W -f='${Version}' #{pkg_name}", timeout: 15)
@@ -403,13 +632,6 @@ module ChefClientUpdaterEnterprise
 
         ver = cmd.stdout.strip
         (ver.empty? || ver.include?('not installed')) ? nil : ver
-      elsif platform?('mac_os_x')
-        cmd = Mixlib::ShellOut.new("pkgutil --pkg-info com.chef.#{pkg_name} 2>/dev/null", timeout: 15)
-        cmd.run_command
-        return unless cmd.exitstatus.zero?
-
-        line = cmd.stdout.lines.find { |l| l.start_with?('version:') }
-        line ? line.split(':').last.strip : nil
       elsif windows?
         # chef-ice's MSI registers DisplayName as "Chef Infra (air-gapped) - chef-ice",
         # not the bare product name — match on substring rather than exact equality.
@@ -430,23 +652,6 @@ module ChefClientUpdaterEnterprise
         ver = cmd.stdout.strip
         ver.empty? ? nil : ver
       end
-    end
-
-    # Returns the installed version, preferring Habitat over native packages.
-    # Falls back to filesystem glob, then native package query if hab version is not found.
-    def current_installed_version(pkg_name, hab_pkg)
-      ver = current_hab_version(hab_pkg)
-      return ver unless ver.nil?
-
-      dirs = hab_pkg_dirs(hab_pkg)
-      unless dirs.empty?
-        newest = dirs.last
-        # Path structure: .../VERSION/RELEASE — version is the second-to-last component
-        fs_ver = hab_dir_version(newest)
-        return fs_ver unless fs_ver.nil? || fs_ver.empty?
-      end
-
-      current_native_version(pkg_name)
     end
 
     # Derives the root of the currently running Chef installation.
@@ -472,13 +677,6 @@ module ChefClientUpdaterEnterprise
         # Fallback
         ::File.expand_path('../..', RbConfig::CONFIG['bindir'])
       end
-    end
-
-    # Returns true if `chef-client` resolves via $PATH
-    def chef_client_on_path?
-      exe = windows? ? 'chef-client.bat' : 'chef-client'
-      path_dirs = ENV['PATH'].to_s.split(::File::PATH_SEPARATOR)
-      path_dirs.any? { |dir| ::File.executable?(::File.join(dir, exe)) }
     end
 
     # Repairs the current process's PATH on Windows so that plain executable

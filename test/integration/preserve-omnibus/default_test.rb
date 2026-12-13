@@ -9,6 +9,11 @@
 
 title 'preserve-omnibus verification'
 
+# macOS keeps Habitat under /opt/hab, and a non-interactive SSH shell there has no
+# /usr/local/bin in PATH, so call the binlink by its full path.
+hab_root = os.darwin? ? '/opt/hab' : '/hab'
+chef_client = os.darwin? ? '/usr/local/bin/chef-client' : 'chef-client'
+
 # The recipe installs `latest` (the `version` property's default), so the version
 # that lands changes whenever a newer chef-ice is promoted to stable. Discover
 # what actually installed rather than hardcoding a number that hard-fails the day
@@ -20,7 +25,7 @@ installed_versions =
   if os.windows?
     powershell('Get-ChildItem -Name C:\hab\pkgs\chef\chef-infra-client').stdout
   else
-    command('ls -1 /hab/pkgs/chef/chef-infra-client').stdout
+    command("ls -1 #{hab_root}/pkgs/chef/chef-infra-client").stdout
   end.split("\n").map(&:strip).grep(/\A\d+(\.\d+)*\z/)
 
 expected_version = pinned || installed_versions.max_by { |v| Gem::Version.new(v) }
@@ -30,14 +35,14 @@ describe 'installed chef-infra-client Habitat versions' do
   it { should_not be_empty }
 end
 
-describe command('chef-client --version') do
+describe command("#{chef_client} --version") do
   its('exit_status') { should eq 0 }
   its('stdout') { should match(/Chef Infra Client/) }
   its('stdout') { should include(expected_version) } if expected_version
 end
 
 if os.linux?
-  describe file('/usr/bin/chef-client') do
+  describe file('/bin/chef-client') do
     it { should exist }
     it { should be_symlink }
     it { should be_executable }
@@ -49,6 +54,24 @@ if os.linux?
   describe file('/opt/chef') do
     it { should exist }
     it { should be_directory }
+  end
+end
+
+if os.darwin?
+  describe file('/usr/local/bin/chef-client') do
+    it { should exist }
+    it { should be_symlink }
+    its('link_path') { should include('/opt/hab/pkgs/chef/chef-infra-client/') }
+    its('link_path') { should include(expected_version) } if expected_version
+  end
+
+  describe file('/opt/chef') do
+    it { should exist }
+    it { should be_directory }
+  end
+
+  describe command('pkgutil --pkg-info com.getchef.pkg.chef') do
+    its('exit_status') { should eq 0 }
   end
 end
 

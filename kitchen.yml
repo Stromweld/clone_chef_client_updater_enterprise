@@ -62,11 +62,24 @@ suites:
               set -e
               root=/tmp/kitchen
               [ -f /opt/kitchen/client.rb ] && root=/opt/kitchen
+              bin=/bin/chef-client
+              [ "$(uname -s)" = "Darwin" ] && bin=/usr/local/bin/chef-client
+              # macOS only: work around a chef-ice macOS packaging bug (the Habitat Ruby default
+              # CA bundle path does not exist and the binstub sets no
+              # SSL_CERT_FILE, so HTTPS fails with "unable to get local issuer
+              # certificate"). Use the core/cacerts bundle named by the installed
+              # release RUNTIME_ENVIRONMENT; verification stays on.
+              if [ "$(uname -s)" = "Darwin" ]; then
+                rel="$(dirname "$(dirname "$(readlink -f "$bin")")")"
+                f="$(sed -n "s/^SSL_CERT_FILE=//p" "$rel/RUNTIME_ENVIRONMENT" | tr -d \")"
+                [ -f "$f" ] || { echo "SSL_CERT_FILE from $rel/RUNTIME_ENVIRONMENT is missing: $f" >&2; exit 1; }
+                export SSL_CERT_FILE="$f"
+              fi
               export TEST_KITCHEN=1 IS_KITCHEN=true CHEF_LICENSE=accept-no-persist HAB_LICENSE=accept-no-persist CHEF_LICENSE_KEY="<%= ENV.fetch('CHEF_LICENSE_KEY', nil) %>"
               if [ "$(id -u)" = "0" ]; then
-                /usr/bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"
+                "$bin" --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"
               else
-                sudo -E /usr/bin/chef-client --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"
+                sudo -E "$bin" --local-mode --config "$root/client.rb" --json-attributes "$root/dna.json"
               fi
             '
           excludes:
@@ -74,6 +87,7 @@ suites:
             - windows-2025
             - windows-11
             - windows-latest
+            - windows-11-arm
         - remote: |
             $env:CHEF_LICENSE='accept-no-persist'; $env:HAB_LICENSE='accept-no-persist'; $env:CHEF_LICENSE_KEY='<%= ENV.fetch('CHEF_LICENSE_KEY', nil) %>'; $env:TEST_KITCHEN='1'; $env:IS_KITCHEN='true'; C:\hab\bin\chef-client.bat --local-mode --config $env:TEMP\kitchen\client.rb --json-attributes $env:TEMP\kitchen\dna.json
           includes:
@@ -81,18 +95,22 @@ suites:
             - windows-2025
             - windows-11
             - windows-latest
+            - windows-11-arm
     verifier:
       inspec_tests:
         - test/integration/remove-omnibus
   - name: multi-version
     provisioner:
       named_run_list: multi_version
+      attributes:
+        chef_client_updater_enterprise:
+          upgrade_baseline: &upgrade_baseline "19.4.46"
 
     verifier:
       inspec_tests:
         - test/integration/multi-version
       inputs:
-        older_chef_ice_version: '19.2.12'
+        upgrade_baseline: *upgrade_baseline
   - name: scheduler-fix
     provisioner:
       named_run_list: scheduler_fix

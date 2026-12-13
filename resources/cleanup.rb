@@ -29,7 +29,7 @@ use 'partials'
 property :keep_versions, Integer,
          callbacks: { 'must be at least 1' => ->(v) { v >= 1 } },
          default: 1,
-         description: 'Number of most recently installed Habitat versions to retain.'
+         description: 'Number of newest Habitat releases to retain, ordered by version and then release (as `hab pkg list` does).'
 
 default_action :cleanup
 
@@ -66,6 +66,18 @@ action :cleanup do
     unless version && release
       Chef::Log.warn(
         "chef_client_updater_enterprise_cleanup: Skipping malformed Habitat ident #{ident.inspect}"
+      )
+      next
+    end
+
+    # Habitat refuses to uninstall a release another installed package depends on
+    # (e.g. the Chef Workstation's own chef-infra-client). Skip it, loudly, rather
+    # than failing the converge; any other uninstall failure still fails it.
+    dependents = hab_pkg_dependents(new_resource.habitat_package, ident)
+    unless dependents.empty?
+      Chef::Log.warn(
+        "chef_client_updater_enterprise_cleanup: Skipping #{ident}; installed Habitat package(s) " \
+        "depend on it: #{dependents.join(', ')}."
       )
       next
     end

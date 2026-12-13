@@ -31,6 +31,7 @@ Introduced: v0.1.0
 | --- | --- | --- | --- |
 | `habitat_package` | String | `'chef/chef-infra-client'` | Habitat package identifier, used only to confirm `chef-ice` is already installed before proceeding. Must be a bare `origin/name` ident. |
 | `version` | String | `'latest'` | Accepted via the shared property partial but not used by this resource. |
+| `windows_target_dir` | String | `FS_ROOT`, then `SystemDrive` | Windows Habitat drive root used to confirm the replacement is installed. Does not change the legacy omnibus path. |
 | `legacy_omnibus_package` | String | `'chef'` | Legacy omnibus package name to remove via the native package manager. |
 | `remove_directories` | true, false | `true` | Remove the legacy omnibus installation directory after package uninstall. |
 
@@ -45,8 +46,9 @@ Introduced: v0.1.0
   entry is found, the step is skipped with an informational log message.
 - **Linux (all families):** Chef's built-in `package` resource with `action :remove`, so removal is
   idempotent and reports up-to-date correctly. Failures are ignored.
-- **macOS:** Runs `pkgutil --forget com.chef.chef` only if that package receipt is currently
-  registered.
+- **macOS:** Runs `pkgutil --forget` for each omnibus receipt that is currently registered —
+  `com.getchef.pkg.chef` (what omnibus Chef actually registers) and the legacy `com.chef.chef`.
+  chef-ice's own receipt (`io.chef.chef-ice.core`) is never touched.
 - Any other platform: no package-manager removal step is run (directory removal still applies if
   `remove_directories` is `true`).
 
@@ -57,7 +59,11 @@ When `remove_directories` is `true`:
 - **Linux/macOS:** `/opt/chef`
 - **Windows:** `C:\opscode\chef`
 
-`chef-ice` has no `/opt/chef-ice` equivalent to remove — its payload lives under `/hab/pkgs/` and is
+On macOS the omnibus pkg also symlinks its binaries into `/usr/local/bin`, so the resource deletes
+every symlink there that points into `/opt/chef`, as Chef's documented macOS uninstall does. Links
+already pointing at chef-ice are left alone.
+
+`chef-ice` has no `/opt/chef-ice` equivalent to remove — its payload lives under `/hab/pkgs/` (`/opt/hab/pkgs/` on macOS) and is
 managed by `chef_client_updater_enterprise_cleanup`.
 
 If `/opt/chef` is itself a dedicated mount point (some sites mount a separate block device there,

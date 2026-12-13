@@ -3,44 +3,45 @@
 # Cookbook:: chef_client_updater_enterprise_test
 # Recipe:: multi_version
 #
-# Tests version-pinned upgrade scenario:
-#   1. Install older version, no binlinks, no scheduler reconvergence
-#   2. Install 19.3.15, still no binlinks/reconvergence
-#   3. Install whatever the channel currently resolves to as latest
-#   4. Binlink to the newest version present on disk
-#   5. Cleanup, keeping only that newest version
+# Tests the side-by-side upgrade scenario:
+#   1. Record the Habitat releases already present on disk in a marker file, and fail unless the
+#      baseline is one of them
+#   2. Install the latest stable version next to it
+#   3. Binlink to the newest version present on disk
+#   4. Cleanup, keeping only that newest version (and any older release another installed Habitat
+#      package depends on)
 #
-# NOTE: step 3 makes the end state depend on the current stable channel, so it
-# is NOT pinned in the verifier. test/integration/multi-version/default_test.rb
-# queries the Commercial Download API's /versions/latest endpoint for whatever
-# `latest` resolves to at verify time. Do not reintroduce a hardcoded
-# `expected_chef_ice_version` input for this suite.
+# The baseline is the Habitat package chef/chef-infra-client/19.4.46, installed by the CI workflow
+# BEFORE Kitchen runs (`hab pkg install`, authenticated with the repository's HAB_AUTH_TOKEN, which
+# never reaches Chef or the target's environment). It is the upgrade SOURCE: the Commercial Download
+# API resolves a request for 19.4.46 to 19.4.46.1 on every platform, so no native 19.4.46 package
+# exists. This therefore exercises a Habitat release transition, not a native package-to-package
+# upgrade. Where the runner's Chef Workstation already depends on that same release (macOS and
+# Windows), the install is a no-op and cleanup must keep the release instead of removing it.
 #
-# The "older" starting version differs by platform: chef-ice's Windows MSI
-# only gained CHEF_PRESERVE_OMNIBUS support in builds after ~2026-04-23
-# (see resources/install.rb's windows? branch for details). 19.2.12 predates
-# that fix and would always destructively migrate on Windows, so Windows uses
-# 19.3.14 (first version confirmed to support it) as its starting point.
-# RHEL/SUSE/Ubuntu keep 19.2.12, already validated against the rpm/deb fixes.
-older_chef_ice_version = windows? ? '19.3.14' : '19.2.12'
+# Kitchen passes the same baseline to the verifier. The marker file lets the verifier prove
+# which releases existed BEFORE the upgrade and cleanup ran, so it cannot pass vacuously.
+baseline = node['chef_client_updater_enterprise']['upgrade_baseline']
+hab_root = '/hab'
+hab_root = 'C:/hab' if windows?
+hab_root = '/opt/hab' if platform?('mac_os_x')
+marker = windows? ? 'C:/chef-ice-multi-version-releases.txt' : '/tmp/chef-ice-multi-version-releases.txt'
+pkg_glob = "#{hab_root}/pkgs/chef/chef-infra-client/*/*"
 
-# Install older version first
-chef_client_updater_enterprise_install "install chef-ice #{older_chef_ice_version}" do
-  version older_chef_ice_version
-  manage_binlinks false
-  update_scheduler_resources false
-  license_key node['chef_client_updater_enterprise']['license_key']
+# Written once: a later converge must not overwrite the record of what existed before cleanup.
+ruby_block 'record chef-infra-client releases present before the upgrade' do
+  not_if { ::File.exist?(marker) }
+  block do
+    idents = Dir.glob(pkg_glob).select { |d| File.file?("#{d}/IDENT") }.map { |d| d.split('/').last(4).join('/') }.sort
+    if baseline && idents.none? { |i| i.split('/')[2] == baseline }
+      raise "baseline chef/chef-infra-client/#{baseline} was not installed before the test (the workflow " \
+            "installs it with `hab pkg install`): #{idents.inspect}"
+    end
+
+    File.write(marker, idents.map { |i| "ident=#{i}\n" }.join)
+  end
 end
 
-# Install newer version
-chef_client_updater_enterprise_install 'install chef-ice 19.3.15' do
-  version '19.3.15'
-  manage_binlinks false
-  update_scheduler_resources false
-  license_key node['chef_client_updater_enterprise']['license_key']
-end
-
-# Install latest version
 chef_client_updater_enterprise_install 'install latest' do
   license_key node['chef_client_updater_enterprise']['license_key']
 end

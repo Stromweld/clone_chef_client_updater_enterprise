@@ -21,7 +21,7 @@ chef_client_updater_enterprise_install 'install chef-ice' do
 end
 
 # Step 2: Explicit binlinks step — ensures the chef-client binlink exists
-# (/usr/bin on Linux, /usr/local/bin on macOS, C:\hab\bin on Windows).
+# (/bin on Linux, /usr/local/bin on macOS, C:\hab\bin on Windows).
 # (Also called automatically by install when manage_binlinks: true)
 chef_client_updater_enterprise_binlinks 'create hab binlinks'
 

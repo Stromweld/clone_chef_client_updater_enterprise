@@ -7,6 +7,11 @@
 
 title 'chef-ice installation verification'
 
+# macOS keeps Habitat under /opt/hab, and a non-interactive SSH shell there has no
+# /usr/local/bin in PATH, so call the binlink by its full path.
+hab_root = os.darwin? ? '/opt/hab' : '/hab'
+chef_client = os.darwin? ? '/usr/local/bin/chef-client' : 'chef-client'
+
 # The recipe installs `latest`, so discover what landed rather than hardcoding.
 pinned = input('expected_chef_ice_version', value: nil)
 pinned = nil unless pinned.is_a?(String) && !pinned.empty?
@@ -15,13 +20,13 @@ installed_versions =
   if os.windows?
     powershell('Get-ChildItem -Name C:\hab\pkgs\chef\chef-infra-client').stdout
   else
-    command('ls -1 /hab/pkgs/chef/chef-infra-client').stdout
+    command("ls -1 #{hab_root}/pkgs/chef/chef-infra-client").stdout
   end.split("\n").map(&:strip).grep(/\A\d+(\.\d+)*\z/)
 
 expected_version = pinned || installed_versions.max_by { |v| Gem::Version.new(v) }
 
 # chef-client binary must be callable and report the correct product name
-describe command('chef-client --version') do
+describe command("#{chef_client} --version") do
   its('exit_status') { should eq 0 }
   its('stdout') { should match(/Chef Infra Client/) }
   its('stdout') { should include(expected_version) } if expected_version
@@ -38,9 +43,9 @@ describe 'chef-infra-client Habitat versions retained by cleanup (keep_versions 
 end
 
 # Platform-specific binlink checks
-# Linux: explicit --dest /usr/bin (well-known, always in PATH)
+# Linux: Habitat's default binlink destination.
 if os.linux?
-  describe file('/usr/bin/chef-client') do
+  describe file('/bin/chef-client') do
     it { should exist }
     it { should be_symlink }
     it { should be_executable }
@@ -51,13 +56,14 @@ if os.linux?
   end
 end
 
-# macOS: explicit --dest /usr/local/bin (SIP protects /usr/bin)
+# macOS: Habitat's default binlink destination (SIP protects /usr/bin).
 if os.darwin?
   describe file('/usr/local/bin/chef-client') do
     it { should exist }
     it { should be_symlink }
     it { should be_executable }
-    its('link_path') { should include('/hab/pkgs/chef/chef-infra-client/') }
+    its('link_path') { should include('/opt/hab/pkgs/chef/chef-infra-client/') }
+    its('link_path') { should include(expected_version) } if expected_version
   end
 end
 

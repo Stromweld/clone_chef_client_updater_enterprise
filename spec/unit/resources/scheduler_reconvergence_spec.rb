@@ -5,7 +5,7 @@ require 'spec_helper'
 # Unit coverage for chef_client_updater_enterprise_scheduler_reconvergence in isolation
 # (extracted from resources/install.rb; see AGENTS.md "Scheduler Reconvergence").
 # Follows the same low-level stubbing pattern as install_spec.rb: fake the filesystem
-# primitives current_installed_version/chef_client_hab_binary_path read, not the helper
+# primitives hab_pkg_dirs/chef_client_hab_binary_path read, not the helper
 # methods themselves.
 describe 'chef_client_updater_enterprise_scheduler_reconvergence' do
   let(:hab_pkg) { 'chef/chef-infra-client' }
@@ -20,6 +20,8 @@ describe 'chef_client_updater_enterprise_scheduler_reconvergence' do
     allow(::File).to receive(:directory?).with(root).and_return(true)
     allow(::File).to receive(:directory?).with(release_dir).and_return(true)
     allow(::Dir).to receive(:glob).with("#{root}/*/*").and_return([release_dir])
+    allow(::File).to receive(:file?).and_call_original
+    allow(::File).to receive(:file?).with("#{release_dir}/IDENT").and_return(true)
     allow(::File).to receive(:exist?).and_call_original
     allow(::File).to receive(:exist?).with(resolved_binary_path).and_return(true)
   end
@@ -43,8 +45,12 @@ describe 'chef_client_updater_enterprise_scheduler_reconvergence' do
       pkg = hab_pkg
 
       converge_resource do
-        chef_client_cron 'chef-client'
-        chef_client_systemd_timer 'chef-client'
+        chef_client_cron 'chef-client' do
+          chef_binary_path ''
+        end
+        chef_client_systemd_timer 'chef-client' do
+          chef_binary_path ''
+        end
 
         chef_client_updater_enterprise_scheduler_reconvergence 'default' do
           habitat_package pkg
@@ -87,7 +93,9 @@ describe 'chef_client_updater_enterprise_scheduler_reconvergence' do
       pkg = hab_pkg
 
       chef_run = converge_resource do
-        chef_client_cron 'chef-client'
+        chef_client_cron 'chef-client' do
+          chef_binary_path ''
+        end
 
         chef_client_updater_enterprise_scheduler_reconvergence 'default' do
           habitat_package pkg
@@ -146,6 +154,8 @@ describe 'chef_client_updater_enterprise_scheduler_reconvergence' do
       allow(::File).to receive(:directory?).with(windows_root).and_return(true)
       allow(::File).to receive(:directory?).with(windows_release_dir).and_return(true)
       allow(::Dir).to receive(:glob).with("#{windows_root}/*/*").and_return([windows_release_dir])
+      allow(::File).to receive(:file?).and_call_original
+      allow(::File).to receive(:file?).with("#{windows_release_dir}/IDENT").and_return(true)
       allow(::File).to receive(:exist?).and_call_original
       allow(::File).to receive(:exist?).with(shim_path).and_return(true)
       allow(::File).to receive(:exist?).with(::File.join(windows_release_dir, 'bin', 'chef-client.bat')).and_return(true)

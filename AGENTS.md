@@ -13,7 +13,7 @@ Resource-driven only — no `recipes/` or `attributes/`. Four resources (`instal
 
 **Partials.** Chef's `use` auto-prepends an underscore, so the single file `resources/_partials.rb`
 is referenced as `use 'partials'` (`use '_partials'` would look for `__partials.rb`). Every resource
-opens with that line. It holds only the two genuinely shared properties:
+opens with that line. It holds the genuinely shared properties:
 
 - `habitat_package` — `regex`-constrained to a bare `origin/name` ident. `cleanup.rb` must still
   shell-escape it; the regex is an early, actionable error, not the security control.
@@ -22,6 +22,8 @@ opens with that line. It holds only the two genuinely shared properties:
   the coerce they disagreed (`== 'latest'` vs `.downcase`), so `version 'Latest'` meant "pinned
   version named Latest" to one resource and "newest installed" to another. Do not remove the coerce
   or reintroduce ad-hoc `.downcase` at comparison sites.
+- `windows_target_dir` — an optional drive root for a new Windows installation. Shared by every
+  resource so installs, binlinks, cleanup, and scheduler paths agree.
 
 Do not split this into more partials unless a property is actually shared by multiple resources.
 `use` requires Chef >= 17.0, enforced by `chef_version '>= 17.0'` in `metadata.rb`.
@@ -33,7 +35,7 @@ converging in the right order. Do not remove it.
 tuning, toggles), keeping them out of resource reporting and why-run: `license_key`, `download_dir`,
 `download_url`, `checksum`, `download_retries`, `download_retry_delay`, `manage_binlinks`,
 `update_scheduler_resources`, `preserve_omnibus`, `fstab_handling` (install); `force` (binlinks);
-`remove_directories` (remove_omnibus). Properties describing *what* the system should look like keep
+`remove_directories` (remove_omnibus); `windows_target_dir` (shared partial). Properties describing *what* the system should look like keep
 the default `true`: `product_name`, `channel`, `version`, `habitat_package`,
 `legacy_omnibus_package`, `keep_versions`. `spec/unit/resources/install_spec.rb` pins the split.
 
@@ -92,9 +94,13 @@ Keep the table minimal; remapping a name the API already accepts creates a secon
 This is not hypothetical: `almalinux` is `kitchen.yml`'s RHEL proxy and `oracle` is in the Dokken
 matrix. Sending `pm` explicitly does not help — the unknown name still fails the DB lookup, just
 with the vaguer `{"message":"Product information not found."}` (verified with `p=almalinux&pm=rpm`).
-`mac_os_x` is accepted but returns `Product information not found` because chef-ice publishes no
-macOS artifact; that is expected, not a mapping bug. `spec/unit/libraries/helpers_spec.rb` pins both
-lists.
+`mac_os_x` is accepted verbatim. `spec/unit/libraries/helpers_spec.rb` pins both lists.
+
+**`m` is `aarch64` for ARM64 and `x86_64` for x64** (`Helpers#download_api_architecture`).
+On Apple Silicon Ohai reports `arm64`; the API requires `aarch64` for the DMG. Older Ohai on
+Windows passes through WMI's `ARM64-based PC` `SystemType`. Normalize that too, but don't
+fall back to x86_64 when a Windows ARM64 MSI isn't published. Pass Intel macOS through as
+`x86_64` and let the API report unavailable artifacts instead of checking architecture locally.
 
 **Requests go through `Chef::HTTP::Simple`**, not `Net::HTTP`, so they honor the same
 `Chef::Config` proxy settings as `remote_file`. `commercial_api_get` retries transient network
@@ -144,7 +150,7 @@ built from the URL with its query stripped so `license_id` never reaches the log
 ## Sensitive Data
 
 `sensitive true` is set on the `license_key` property and on the three resources that touch key
-material: the artifact `remote_file`, `execute[migrate-ice apply airgap]`, and the Windows
+material: the artifact `remote_file`, `file[/tmp/chef_env]`, and the Windows
 `windows_env['CHEF_LICENSE_KEY for chef-ice MSI install']`. `scrub_license_key` covers the remaining
 path — API failures whose URLs carry `license_id`.
 
@@ -173,51 +179,94 @@ report their own status, so wrapping them double-reports one change.
 own converge time — `install` can install a package *during* the same converge. That is exactly why
 they live in `not_if`/`only_if` guards and `lazy {}` blocks.
 
-## Install: Preserving Multiple Versions
+## Install: Native Installers Own the Migration
 
-Every `chef-ice` package bundles a `migrate-ice` tool that the package manager's install transaction
-invokes unconditionally, with no flag to preserve a previously installed version's Habitat
-directory. `install` works around this per platform so a newer chef-ice never deletes an older one,
-and preserves the legacy omnibus install when `preserve_omnibus` is true.
+**Supported releases are 19.4.46.1 and newer — documented only, not enforced.** Earlier releases
+have installers that ignore the settings below and delete the previous version's Habitat directory,
+which this cookbook used to work around with `--noscripts`, Debian stub/restore and a direct
+`migrate-ice` `execute`. Those workarounds are gone; do not reintroduce them. A code-level
+minimum-version gate was deliberately removed: it could not run on Linux/Windows `download_url`
+with `version 'latest'` anyway, so the floor lives in the docs. The omnibus version being migrated
+from does not matter.
 
-- **RHEL family** — `rpm_package` directly (bypassing dnf/yum) with `--replacefiles --noscripts
-  --nodigest`, then runs `migrate-ice` via a separate `execute`. `--noscripts` suppresses the RPM's
-  `%post` (which always runs `migrate-ice` without `--preserve-omnibus`). `--nodigest` is required
-  because chef-ice's RPM is always built on an Amazon Linux 2 builder regardless of target and lacks
-  a modern per-file payload digest — rpm 4.x tolerates this, rpm 6.x (Fedora) hard-fails. It does
-  not skip the sha256 (enforced by the `remote_file`'s `verify` block) or GPG (already skipped by
-  `--noscripts`). Do not switch to `package`/`dnf_package`/`yum_package` — they erase the previous
-  NEVRA's entire file tree, including its Habitat directory, on upgrade.
-- **Debian family** — `dpkg --unpack` then `dpkg --configure`, temporarily stubbing `migrate-ice`
-  (and, on upgrades, the previous package's `postrm`, which can `rm -rf /hab`) between the phases;
-  `dpkg -i` has no `--noscripts`. See below.
+**macOS `download_url` + `version 'latest'` still reads the version from the DMG**
+(`macos_dmg_package_version`: read-only `hdiutil attach`, `pkgutil --expand`, the
+`io.chef.chef-ice.core` `PackageInfo`), in a `ruby_block` after the download. This is for
+idempotency, not gating: Chef's `dmg_package` `load_current_value` only checks for the `.app` or an
+unversioned `pkgutil --pkg-info` receipt, so without a version it either reinstalls every converge
+or never upgrades. Do not remove it on the grounds that the gate is gone.
 
-  **`dpkg --unpack` uses `--force-conflicts`.** chef-ice's `.deb` declares `Conflicts:
-  chef-workstation`, so a bare `dpkg --unpack` refuses to unpack it on any box already carrying any
-  chef-workstation variant — including CI runners bootstrapped with chef-workstation-enterprise
-  purely to get `kitchen`/`inspec` tooling (`dpkg: ... conflicting packages - not installing
-  chef-ice`). This conflict declaration is considered overly broad for this cookbook's purposes, not
-  an actual incompatibility: chef-ice's payload lives entirely under `/hab`, so it and
-  chef-workstation are expected to coexist side-by-side. `--force-conflicts` is a deliberate override
-  of that check, verified via `spec/unit/resources/install_spec.rb`'s "Debian-family platforms"
-  context. **RPM is not (yet) patched the same way** — no current CI job exercises `rpm_package` on
-  a chef-workstation-bootstrapped host, so an analogous RPM `Conflicts:` failure (which would need
-  `--nodeps`, since neither `--replacefiles`, `--noscripts` nor `--nodigest` override it) has not been
-  confirmed live. Fix RPM only once it actually fails the same way — don't preemptively add
-  `--nodeps` without reproducing the failure first.
-- **Windows** — `windows_package` (`installer_type :msi`). Each release has a distinct MSI
-  `ProductCode`/`UpgradeCode`, so side-by-side is already safe; only the `CHEF_PRESERVE_OMNIBUS=1`
-  MSI property is needed (forwarded to migrate-ice by the package's `PostInstall.ps1`, present only
-  on builds from ~2026-04-23 onward). Installs take 7-13 minutes, past `windows_package`'s 600s
-  default, so the resource hardcodes `timeout 1800`. There is no `timeout` cookbook property.
+Each platform hands the package to its native installer, whose post-install runs `migrate-ice`:
 
-Do not simplify any of this back to a plain `package` resource without re-verifying on a live
-multi-version Kitchen suite that the previous version's files survive an upgrade.
+- **RHEL/SUSE** — `rpm_package` (works on dnf/yum/zypper from a local file). chef-ice's `%preun`
+  acts only on a full erase, so an upgrade keeps the previous `/hab/pkgs` version.
+- **Debian** — `dpkg_package`. The `.deb` no longer declares `Conflicts: chef-workstation`, so no
+  `--force-conflicts`.
+- **macOS** — `dmg_package` with `type 'pkg'` and `volumes_dir "Chef Infra Client <version>"`.
+  The provider attaches the image itself with `hdiutil -mountpoint /Volumes/<volumes_dir>`, so the
+  DMG's own volume label does not matter (it happens to match). For `pkg` it installs whichever
+  `.pkg` is on the volume, so `app` needs no override. The DMG has no SLA, so no `accept_eula`.
+  its own idempotency (`.app` dir or unversioned `pkgutil` receipt) cannot tell releases apart, so
+  the Habitat package directory is the guard. If `download_url` uses `version 'latest'`, the
+  installer first reads the version from the downloaded DMG's `PackageInfo`; it never guesses from
+  the URL filename.
+  The pkg is arm64-only (`hostArchitectures="arm64"`), needs macOS 14+, installs its payload to
+  `/opt/hab/migration`, and its post-install runs the shared `chef-ice-post-install.sh` (same
+  `/tmp/chef_env` keys as RPM/DEB). Habitat lives under `/opt/hab` (the root volume is read-only),
+  `hab` at `/opt/hab/bin/hab`, binlinks in `/usr/local/bin`. Its preinstall refuses omnibus Chef
+  Workstation/ChefDK (`/opt/chef-workstation`, `/opt/chefdk`) but not omnibus Chef Infra Client.
+- **Windows** — `windows_package` (`installer_type :msi`, `timeout 1800`; installs take 7-13
+  minutes). All chef-ice MSIs share one `UpgradeCode`, so the new MSI replaces the old one in
+  Programs and Features. Its uninstall script runs only on a real uninstall
+  (`REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE`), so a major upgrade no longer deletes the old
+  release before the new one is installed. MSIs built before that change still do.
+
+**Old releases are kept until `cleanup` only because this cookbook asks for it.** On their own, the
+installers and migrate-ice remove older complete releases once the new release is installed. They
+skip that removal when `CHEF_SKIP_OLD_RELEASE_REMOVAL` is set. `install` always sets it (the MSI
+property `=1`; `true` in `/tmp/chef_env`), so removal stays with `cleanup`, which knows the pinned
+and running versions. Do not drop it.
+
+Every package resource is guarded by `already_current` (target version present under `/hab/pkgs`)
+and notifies the scheduler reconvergence resource `:delayed`.
+
+### Installer Settings
+
+- **Linux/macOS** — `file[/tmp/chef_env]` (`Helpers::CHEF_ENV_FILE`, root, mode 0600,
+  `sensitive true`, `action :nothing`) carries `CHEF_PRESERVE_OMNIBUS`, `CHEF_SKIP_BINLINKING`,
+  `CHEF_FSTAB` (not on macOS) and `CHEF_LICENSE_KEY`. It is created by a `:before` notification
+  from the package resource, so it exists only when an install is about to run. The post-install
+  script parses it (never sources it, allowlisted keys only) and deletes it whatever the outcome;
+  the `:delayed` `:delete` is a backstop. Known gap, deferred: if the converge fails between the
+  `:before` create and the installer starting, the file is left behind until the next install.
+  Do not move it to `/etc/chef-ice/` or any other new directory.
+- **Windows** — MSI properties: `TARGETDIR=<windows_fs_root>\` (from `windows_target_dir`, else
+  `FS_ROOT`, else `SystemDrive`; `C:\` only by default), `CHEF_PRESERVE_OMNIBUS=1` and
+  `CHEF_SKIP_BINLINKING=1` (declared `Secure` in `build-infra-msi.ps1`). `CHEF_LICENSE_KEY` goes
+  through a Machine-scoped `windows_env` created `:before` and deleted `:delayed`.
+
+`fstab_handling` defaults to `ignore` when `preserve_omnibus` is true: `apply` remounts a dedicated
+`/opt/chef` device onto `/hab` and hard-fails where `/opt/chef` is its own mount (every Dokken
+container), and moving the omnibus filesystem contradicts preserving it.
+
+**`preserve_omnibus false` is ignored with a warning when chef-client itself runs from omnibus**
+(`running_under_omnibus?`): migrate-ice's running-client guard would wait on this very process.
+Removing omnibus is `remove_omnibus`'s job on a later run. Keep it a warning, not an error.
 
 ### Windows: `TARGETDIR` Must Be Pinned Explicitly
 
-`install` always passes `TARGETDIR=C:\` (`Helpers::WINDOWS_MSI_TARGETDIR`) in the msiexec `options`,
-independently of `CHEF_PRESERVE_OMNIBUS`. Do not drop it or make it conditional.
+`install` always explicitly passes `TARGETDIR`, independently of `CHEF_PRESERVE_OMNIBUS`.
+`windows_fs_root` resolves Machine `FS_ROOT`, then Process `FS_ROOT`, then `SystemDrive`
+(fallback `C:\`), matching Habitat's root semantics rather than the location of hab.exe.
+`windows_target_dir` permits selecting a drive on a new installation, but rejects conflicts with
+an existing `FS_ROOT` or default system-drive package store. A non-system root is persisted as Machine `FS_ROOT` via an independently
+guarded `windows_env`, so future shells and the MSI agree. All package and binlink paths derive
+from that same root; `hab_env` explicitly supplies it to CLI commands. Do not restore C:-only
+helpers or make just the MSI target configurable. FS_ROOT is a Habitat internal/testing override
+and arbitrary packages may contain absolute paths; a custom root needs a compatible installer.
+
+The evidence below is historical: it establishes why explicit TARGETDIR is necessary, not why
+C: must be the only supported drive.
 
 Only chef-ice **19.3.15 and newer** carry a `SetTARGETDIR = [WindowsVolume]` custom action
 (sequenced in `InstallExecuteSequence` at 799, condition `NOT TARGETDIR`). Verified by exporting the
@@ -266,65 +315,6 @@ suite still returned 1603, for the unrelated `C:\hab` file-lock reason documente
 `TARGETDIR` remains correct and necessary — an off-volume install is genuinely broken for every path
 above — but treat the two as independent failures that happen to share an exit code.
 
-### Debian Stub/Restore Must Stay in One `ruby_block`
-
-The stub → `dpkg --configure` → restore sequence is a **single** `ruby_block` wrapping `shell_out!`
-in `begin/ensure`. Do not split it into three declared resources: Chef has no cross-resource
-`ensure`, so when `dpkg --configure` fails the run aborts and a separate "restore" resource never
-converges — leaving `migrate-ice` as a permanent `#!/bin/sh\nexit 0` stub. Every later converge
-would then run `execute[migrate-ice apply airgap]` against that stub, which exits 0 without
-extracting anything: chef-ice would report clean successful installs forever while `/hab/pkgs`
-stayed empty. The `ensure` still re-raises, so genuine dpkg failures still fail the converge.
-
-A separate self-heal `ruby_block` reclaims a backup stranded by a harder failure (reboot, SIGKILL).
-It runs **before** `dpkg --unpack` deliberately — restoring afterwards would overwrite the newly
-unpacked release's `migrate-ice` with the previous one's. It is also deliberately not guarded by
-`dpkg_already_current`; a stranded backup must be reclaimed whether or not this converge installs.
-
-### `--fresh-install` Is Conditional
-
-`execute[migrate-ice apply airgap]` decides whether to pass `--fresh-install` based on
-`Helpers#chef_client_on_path?`, mirroring migrate-ice's own internal "is chef-client installed?"
-check (which shells out via `$PATH`, not a check for `/opt/chef` on disk):
-
-- **On `$PATH`** (native installs on real VMs/EC2): the non-fresh-install path runs a normal
-  migration and fully respects `--preserve-omnibus true`.
-- **Not on `$PATH`** (minimal Dokken/CI images invoking chef-client by full path): the
-  installed-check fails, so `--fresh-install` is needed to extract the bundle unconditionally.
-
-**Both branches exit 0**, which is why getting this wrong goes undetected: passing `--fresh-install`
-unconditionally silently no-ops on EC2/native VMs (migrate-ice sees chef-client already installed
-and refuses), leaving `/hab/pkgs` empty and the `not_if` never satisfiable. Do not pass it
-unconditionally, and do not gate it on `File.directory?('/opt/chef')` (reintroduces a mount-remount
-failure) — `chef_client_on_path?` is the check that matches migrate-ice's own logic.
-
-### `--fstab ignore` When Preserving Omnibus
-
-`migrate-ice`'s `--fstab` (`apply`/`fail`/`ignore`, default `apply`) is only processed on the
-**migration** path (no `--fresh-install`). `apply` remounts the device at `/opt/chef` onto `/hab`,
-which hard-fails and rolls back when `/opt/chef` is genuinely its own mount point:
-
-```text
-Failure while processing flag `fstab`, Error: error during mount migration:
-  failed to mount <dev> to /hab: exit status 32.
-```
-
-Every kitchen-dokken container bind-mounts `/opt/chef` from the `chef/chef` data container, so this
-fires 100% of the time in Dokken CI on any converge reaching the migration path. That is what broke
-`multi-version` on every Linux platform: the first install takes `--fresh-install` (fstab never
-processed) but binlinks chef-client onto `$PATH`, so the second install in the same converge takes
-the migration path and dies. Suites that install only once per converge never hit it.
-
-`fstab_handling` therefore defaults to `ignore` whenever `preserve_omnibus` is true (preserving the
-omnibus install and moving its filesystem out from under it are contradictory), and to migrate-ice's
-own `apply` otherwise. Do not drop the flag or force `apply`; do not "fix" this by forcing
-`--fresh-install` on the upgrade path, which would silently no-op.
-
-**`execute[migrate-ice apply airgap]` carries `retries 5` / `retry_delay 10`** for an upstream
-migrate-ice/Go GC race (`fatal error: lfstack.push ... runtime.gcBgMarkStartWorkers`, exit 2) while
-extracting the ~160MB tarball under CPU-constrained/emulated environments, regardless of flags or
-`GOMAXPROCS`. Retry is the correct fix — do not address it by altering flag logic or GC tuning.
-
 ## Scheduler Reconvergence (in-place, no process handoff)
 
 When a converge actually installs a new chef-ice version, `install` re-runs any already-declared
@@ -334,7 +324,7 @@ Habitat path (`Helpers#chef_client_hab_binary_path`) before re-running its decla
 purpose is to point an existing schedule at the newly-installed client. No re-exec or exit is
 involved, on any platform.
 
-**Do NOT point `chef_binary_path` at the mutable `/usr/bin/chef-client` binlink — on Linux/macOS.**
+**Do NOT point `chef_binary_path` at the mutable `/bin/chef-client` binlink — on Linux/macOS.**
 Scheduler resources re-resolve it at every *scheduled* invocation as root/SYSTEM, so a writable
 well-known symlink there is a standing local privilege-escalation target between runs. The versioned
 Habitat path points at the immutable, Habitat-verified payload.
@@ -369,8 +359,8 @@ that the binlink is unmanaged or stale, not noise.
 
 `windows_binlink_targets?` compares only the trailing `ORIGIN/NAME/VERSION/RELEASE` ident, because
 `hab_pkg_dirs` yields forward slashes on Windows while `hab pkg binlink` writes backslashes; it
-normalizes separators and requires the full four-segment ident so `19.3.15` cannot match a shim
-naming `19.3.150`.
+normalizes separators and requires the full four-segment ident, standing alone (no adjacent word
+character, `.` or `-`), so `19.3.15` cannot match a shim naming `19.3.150`.
 
 In practice the fallback is dormant: the reconverge `ruby_block` is driven by a `:delayed`
 notification, and `Chef::Runner#converge` drains those only after every declared resource —
@@ -387,7 +377,7 @@ with the version *in position*, and that the two agree with each other.
 `spec/unit/libraries/helpers_spec.rb` pins every branch: the Windows short-circuit when the shim
 matches (including when it matches an explicitly pinned older `version`), the fallback when the shim
 is stale, the fallback when no shim exists yet, that a `19.3.150` shim does not satisfy a `19.3.15`
-resolution, and that Linux *never* short-circuits even when `/usr/bin/chef-client` is present.
+resolution, and that Linux *never* short-circuits even when `/bin/chef-client` is present.
 
 **Must explicitly SET the property — resetting is not enough.** An older bootstrap chef-client's
 `chef_binary_path` default can be a plain hardcoded path, not a `lazy {}` block at all, so
@@ -397,7 +387,7 @@ default, `Property#get` only re-evaluates while the property is unset; the first
 **`chef_client_hab_binary_path` takes the resource's `version`, not just `pkg`, and resolves the
 PINNED version** rather than always `hab_pkg_dirs(pkg).last`. Multiple versions can coexist under
 `/hab/pkgs`; a user pinning an older release (rolling back a regression) must not be silently
-repointed at a newer one. `latest` resolves to `.last`; any explicit version filters to it.
+repointed at a newer one. `latest` resolves to `.last`; any explicit version filters to it (newest release of THAT version).
 
 Declaration order relative to `install` does not matter — Chef compiles the whole resource
 collection before converging. **Gotcha**: inside `action_class`, `run_context` is a CHILD
@@ -417,17 +407,12 @@ that incidental formatting — a backslash-only regex there fails against a perf
 
 **Notification-bound, by design.** The `ruby_block` is `action :nothing`, driven only by delayed
 notifications from resources meaning "chef-ice was actually installed or upgraded in *this*
-converge". `migrate-ice apply airgap`'s `not_if` is satisfied once `pkg_version` exists under
-`/hab/pkgs`, so a steady-state converge does not run it, notify, or reconverge anything.
-
-**Wire the notification per platform, not just to `execute[migrate-ice apply airgap]`.** That
-`execute` is guarded by `only_if { ::File.exist?('/hab/migration/bin/migrate-ice') }`, a Linux-only
-path — on Windows the MSI's embedded `PostInstall.ps1` invokes migrate-ice inside the msiexec
-transaction instead. So the `windows_package` and the generic non-RHEL/non-Debian `package` fallback
-carry the same `notifies :reconverge, 'chef_client_updater_enterprise_scheduler_reconvergence[default]', :delayed`.
-Both are natively idempotent, so they notify only on a real install. Chef de-duplicates delayed
-notifications by resource+action, so a platform where both fire still reconverges once. Without the
-Windows notification a `chef_client_scheduled_task` is never repointed.
+converge". Every native package resource (`rpm_package`, `dpkg_package`, `dmg_package`,
+`windows_package`) carries `notifies :reconverge, 'chef_client_updater_enterprise_scheduler_reconvergence[default]', :delayed`
+and is guarded by `already_current` (the target version is present under `/hab/pkgs`), so a
+steady-state converge neither installs, notifies, nor reconverges. The installers run migrate-ice
+themselves (inside the msiexec transaction on Windows), so the package resource is the only
+correct notifier. Without it a schedule is never repointed.
 
 The `chef_client_updater_enterprise_scheduler_reconvergence 'default'` resource itself is declared
 once, near the top of `action :install`, as `action :nothing` guarded by
@@ -465,30 +450,51 @@ though `habitat_package` is regex-validated. `spec/unit/resources/cleanup_spec.r
 the declared `execute["remove Habitat package <ident>"]` resources and their `command` content, not
 a package matcher.
 
+**Dependents are skipped, not failed.** Habitat refuses `hab pkg uninstall` of a release another
+installed package depends on (`Can't remove package: ... It is a dependency of N packages`); the CI
+runner's Chef Workstation is built on its own `chef/chef-infra-client` release, which failed
+`multi-version` on Windows and macOS. Before declaring each `execute`, `cleanup` calls
+`Helpers#hab_pkg_dependents`, a pure-Ruby scan of the `DEPS` and `TDEPS` files in every other
+installed package directory under the Habitat package root (same on Linux/macOS/Windows; a directory
+counts only with a regular `IDENT`, as everywhere else). A release with dependents is skipped with a
+`Chef::Log.warn` naming the dependents; any other uninstall failure still fails the converge. Do not
+catch/ignore the `hab pkg uninstall` failure instead — that would hide real errors. The scan runs in
+the action body (plain Ruby), which is correct here because it must see the filesystem at cleanup's
+own converge time. `cleanup_spec.rb` and `helpers_spec.rb` cover it with temp-dir fixtures (DEPS, TDEPS
+only, no dependents, dependent without `IDENT`).
+
 ## Binlinks
 
-`hab pkg binlink` creates symlinks for all package binaries. This cookbook always passes an explicit
-`--dest` (`Helpers#chef_client_binlink_dir`) because Habitat's default does not match these paths:
-`/usr/bin` on Linux, `/usr/local/bin` on macOS, `.bat` shims in `C:\hab\bin` on Windows (added to
-system PATH via `windows_path`).
+`hab pkg binlink` creates symlinks for all package binaries. This cookbook relies on Habitat's
+platform-default destinations: `/bin` on Linux, `/usr/local/bin` on macOS, and `.bat` shims in
+`C:\hab\bin` on Windows (added to system PATH via `windows_path`).
 
-`:remove` is a no-op that logs a warning — Habitat has no bulk unbinlink command.
+`:remove` deletes `chef_client_binlink_path` (the `chef-client` link or `.bat` shim) with a `file` resource. Habitat has no bulk unbinlink command, so other package binlinks are left alone.
 
-`:create`'s `execute` MUST stay idempotent on every platform: `migrate-ice apply airgap` already
-creates the binlink as a side effect, so the `not_if` (`binlink_current?` /
-`binlink_current_windows?`, both `action_class` methods in `resources/binlinks.rb`) is satisfied
-immediately and `hab pkg binlink` never re-runs in practice. Linux/macOS check via
-`File.symlink?`/`File.readlink`; Windows binlinks are generated `.bat` shims (never true symlinks),
-so they instead check whether the shim's content already references the resolved install path. Do
-not remove either guard.
+`install`'s `manage_binlinks` controls both halves: when false the installer is told
+`CHEF_SKIP_BINLINKING` (`--skip-binlinking` for migrate-ice) and `binlinks` is not declared; when
+true the installer binlinks and `binlinks` is declared as well.
+
+`:create`'s `execute` MUST stay idempotent on every platform: the installer's migrate-ice already
+creates the binlink as a side effect when `manage_binlinks` is true, so the `not_if`
+(`binlink_current?` in `resources/binlinks.rb` on Linux/macOS, `Helpers#windows_binlink_targets?` on
+Windows) is satisfied immediately and `hab pkg binlink` never re-runs in practice. Linux/macOS check
+via `File.symlink?`/`File.readlink`; Windows binlinks are generated `.bat` shims (never true
+symlinks), so they instead check whether the shim's content already references the resolved release.
+The Windows check is the same helper the scheduler path uses, so the two cannot disagree. Do not
+remove either guard.
 
 Stale-destination cleanup on Linux/macOS uses a `file` resource with `action :delete`, not a
 `ruby_block` calling `::File.unlink` — `file` is idempotent and why-run aware and correctly reports
 "up to date", whereas a `ruby_block` reports "updated" every time. Its guard still discriminates a
-stale *regular file* (an old omnibus binary at `/usr/bin/chef-client`) from a symlink or directory:
+stale *regular file* (an old omnibus binary at `/bin/chef-client`) from a symlink or directory:
 `file action :delete` would happily unlink a correct current symlink, and `hab pkg binlink --force`
 already replaces a symlink whose target changed. Deleting a correct symlink every converge is
 exactly what previously made this resource non-idempotent.
+
+`spec/unit/resources/binlinks_spec.rb` pins the binlinks guards at the resource boundary with real
+files in a temp directory (symlink, stale regular file, `.bat` shim) and a stand-in `win32/registry`
+for the `windows_path` guard.
 
 ## Omnibus Removal
 
@@ -504,8 +510,18 @@ confirmed).
 
 **Linux/macOS** use the native `package ... action :remove` (idempotent, correct up-to-date
 reporting) rather than shelling out to rpm/dpkg. With `remove_directories`, both delete `/opt/chef`
-only — not `/opt/chef-ice`, which does not exist; chef-ice's payload lives under `/hab/pkgs/`. macOS
-additionally runs `pkgutil --forget com.chef.chef`, only if that receipt is registered.
+only — not `/opt/chef-ice`, which does not exist; chef-ice's payload lives under `/hab/pkgs/`
+(`/opt/hab/pkgs/` on macOS). macOS additionally runs `pkgutil --forget` for each omnibus receipt
+that is registered and, with `remove_directories`, deletes the `/usr/local/bin` symlinks pointing
+into `/opt/chef` (`Helpers#legacy_omnibus_symlinks`) — the omnibus pkg's postinstall creates them
+and nothing else removes them, matching Chef's documented macOS uninstall. Links already repointed
+at chef-ice are left alone.
+
+**macOS receipt ids are not the package name** (verified with `pkgutil --pkgs` on macOS 15 arm64):
+omnibus registers `com.getchef.pkg.chef` (older builds `com.chef.chef`), chef-ice registers
+`io.chef.chef-ice.core`. They live in `Helpers::MACOS_PKG_RECEIPTS`; `remove_omnibus` looks up its own
+ids through `macos_pkg_receipts`. Keep chef-ice's entry — `remove_omnibus` only touches omnibus ids.
+`current_native_version` has no macOS branch: `install`'s macOS guard is the Habitat package directory.
 
 An earlier concern that `dnf_package`'s bundled `dnf_helper.py` might be missing after `migrate-ice`
 does not apply: removal only runs once already confirmed under chef-ice, so the loaded chef gem's
@@ -590,8 +606,8 @@ entries that are already present.
 - **`windows_path :add` never propagates its inner `env` sub-resource's "no change" status** — the
   outer resource counts as updated even when the nested `env "path"` is up to date.
   `binlinks.rb`'s `windows_path 'C:\hab\bin'` works around this with an explicit `not_if` reading
-  the live Machine PATH (via `Win32::Registry`, falling back to `ENV['PATH']`), matched
-  case-insensitively.
+  the live Machine PATH (`Helpers#windows_machine_env('path')`, falling back to `ENV['PATH']`), matched
+  case-insensitively. `windows_machine_env` is the one registry reader, shared with `windows_machine_fs_root`.
 
 **General pattern**: treat any Chef-core resource with internally-nested sub-resources as suspect on
 converge-twice checks, and guard it independently with `not_if`/`only_if`.
@@ -615,28 +631,88 @@ a resource/library file is added, removed, or renamed, update the matching symli
 `spec/unit/fixture_sync_spec.rb` fails if the sets drift.
 
 `.rubocop.yml` lints everything including `spec/` and `test/`; only `Gemfile` and `Policyfile.rb`
-are excluded. Run `chef exec cookstyle .`.
+are excluded. Lint with `cookstyle` (not rubocop-chef).
+
+`.rspec` sets `--pattern spec/unit/**/*_spec.rb`, which overrides file arguments: `rspec <file>`
+still runs the whole suite. Filter with `-e` or `file:line` instead.
+
+Fauxhai ships no `mac_os_x` 15 data, so macOS specs use `12`. They also stub `hab_pkg_dirs`,
+because the macOS Habitat root `/opt/hab/pkgs` is real on a Mac running Habitat-based Chef
+Workstation and would otherwise leak into the specs.
+
+ChefSpec's `find_resource` evaluates lazy properties of every resource it scans; asserting a
+resource is absent by name (`resource_collection.all_resources.map(&:to_s)`) avoids tripping the
+binlinks `execute`'s lazy command, which raises when no Habitat package is installed.
+
+Chef Workstation 26.1.3 (Habitat-based) bundles ChefSpec 9.3.6, which requires
+`rspec/matchers/expecteds_for_multiple_diffs`, a path its bundled rspec-expectations 3.13.5 does not
+provide (the class lives in `multi_matcher_diff.rb`). Locally this needs an out-of-repo `-I` shim
+file that requires `rspec/matchers/multi_matcher_diff`; also unset `GEM_HOME`/`GEM_PATH` so chruby
+gems don't shadow Workstation's. Do not add the shim to the repo.
 
 ## Test Kitchen Platforms and Suites
 
-Five suites, each backed by a named run-list in
+Six suites, each backed by a run-list in
 `test/cookbooks/chef_client_updater_enterprise_test/recipes/`: `default`, `preserve-omnibus`,
-`remove-omnibus`, `multi-version`, `scheduler-fix`.
+`remove-omnibus`, `multi-version`, `scheduler-fix`, `scheduler-reconvergence`.
 
-**`multi-version`'s expected version is resolved at verify time, not pinned.** Its third install is
+**`multi-version`'s expected version is resolved at verify time, not pinned.** Its second install is
 deliberately unpinned (`version 'latest'`), so `test/integration/multi-version/default_test.rb`
-GETs `/<channel>/chef-ice/versions/latest` from the Commercial Download API and asserts the single
+GETs `/stable/chef-ice/versions/latest` from the Commercial Download API and asserts the single
 retained Habitat version equals it. `/versions/latest` is used rather than `/metadata` because it
 takes no platform parameters — the InSpec runner's OS is irrelevant and no platform alias is needed.
 The call runs on the runner (not the target) using `ENV['CHEF_LICENSE_KEY']`, never an InSpec input,
 so the key stays out of input/log output; any failure returns nil and degrades to a visible `skip`
 rather than a spurious failure. An explicit `expected_chef_ice_version` input still wins, for
-airgapped runs. Do not reintroduce a hardcoded `expected_chef_ice_version` for this suite — without
+airgapped runs. `kitchen.yml` shares the pinned baseline between the recipe and verifier.
+
+**The baseline is the Habitat package `chef/chef-infra-client/19.4.46`, installed by the CI workflow
+before Kitchen runs.** The Commercial Download API resolves `v=19.4.46` to 19.4.46.1 on every
+platform (no separate 19.4.46 package exists), but Habitat Builder holds the real 19.4.46 in
+`stable` (also `current`/`unstable`) for x86_64-linux (`20261016171510`), aarch64-linux
+(`20261016172003`), x86_64-windows (`20261016182430`) and aarch64-darwin (`20261016175143`). Every
+`chef/*` Habitat package, and even `chef/hab` through the official install script, returns 401
+without a Builder token, so the repository secret `HAB_AUTH_TOKEN` is required. This tests a
+**Habitat release transition, not a native package-to-package upgrade**: the baseline never went
+through a native installer, and 19.4.46.1's native installer finds an existing Habitat client and
+keeps it side by side.
+
+Token rules (do not relax): `HAB_AUTH_TOKEN` is set only through a step-level `env:` on the steps
+that fetch Habitat packages. It never appears in `run:` text, `set -x` output, Kitchen config or
+attributes, test recipes, the Dokken container, artifacts, or the converge target's environment;
+`sudo` gets it through `--preserve-env=HAB_AUTH_TOKEN,HAB_LICENSE`, never `-E`. The test recipe does
+not install the baseline and never receives the token; it only fails when the baseline is missing
+from the disk BEFORE the 19.4.46.1 install (the marker block runs first). When the secret is empty
+(fork pull requests) the steps print a `::notice::`, unset the variable and try anonymously.
+
+Per target:
+
+- **Dokken (Linux containers):** the runner installs the Habitat CLI, `hab pkg download`s the
+  baseline into a directory, and copies the artifacts and a static `hab` into the container, where
+  `hab pkg install --offline --ignore-install-hook <exact ident>` installs it. The package's install
+  hook fetches `core/busybox-static` from Builder, which would need the token in the container, and
+  `--offline` still resolves a fuzzy ident over the network, hence the exact ident and the skipped hook.
+  The borrowed `hab` is removed afterwards. Nothing depends on the baseline, so cleanup removes it.
+- **Ubuntu real runner:** `hab pkg install` runs on the runner. Cleanup removes the baseline.
+- **macOS and Windows:** the runner's Chef Workstation (Habitat `chef/chef-workstation` 26.2.0) already
+  depends on `chef/chef-infra-client/19.4.46/<same release as the stable baseline>`, so the
+  workflow's `hab pkg install` reports `0 new packages` and cleanup must SKIP it with the dependents
+  warning. The verifier pins this per platform (`expected_baseline_kept`, default true on
+  macOS/Windows and false on Linux) in addition to deriving it from `DEPS`/`TDEPS`; do not weaken
+  either. The Windows second-run idempotency step still skips `multi-version`.
+
+The recipe writes a marker (`/tmp/chef-ice-multi-version-releases.txt`, `C:/chef-ice-multi-version-releases.txt`)
+listing the release idents on disk after step 1. The verifier asserts the marker exists, names the
+baseline version (on every platform), then for each recorded older release derives from `DEPS`/`TDEPS`
+whether it must be gone (no dependents) or still present (another package depends on it, so cleanup
+skipped it), and that the retained set equals the newest release plus those skipped ones. Do not
+weaken this to a version-count check: it passes vacuously when the baseline was never installed.
+Do not reintroduce a hardcoded `expected_chef_ice_version` for this suite — without
 the API check, a silently no-opping `install latest` still leaves exactly one version behind with a
 correct binlink and passes every other control in the profile (verified by mutation test).
 
 `metadata.rb` declares broad OS-family `supports`, but tested platforms are narrower and differ per
-driver. There are **five** kitchen config files; `kitchen.yml` is the base and the others are
+driver. There are **four** kitchen config files; `kitchen.yml` is the base and the others are
 selected with `KITCHEN_LOCAL_YAML`:
 
 - `kitchen.yml` (Vagrant, default) — AlmaLinux 9/10, openSUSE Leap 15/16, Ubuntu 24.04/26.04,
@@ -646,8 +722,9 @@ selected with `KITCHEN_LOCAL_YAML`:
   22.04/24.04/26.04). No Windows.
 - `kitchen.ec2.yml` — RHEL 9/10, openSUSE Leap 16, Ubuntu 24.04/26.04, Windows 11, Windows Server
   2022/2025. Substitutes RHEL for Vagrant's AlmaLinux proxies.
-- `kitchen.exec.yml` and `kitchen.proxy.yml` — both declare only `localhost` and `windows-latest`.
-  `kitchen.proxy.yml` is what the Windows CI job uses.
+- `kitchen.proxy.yml` — `localhost`, `macos-latest`, `windows-latest`, and `windows-11-arm`, used
+  by the Ubuntu, macOS, and Windows CI jobs. The Windows matrix excludes `windows-11-arm` until
+  stable native ARM64 packages exist for chef-ice, Chef Workstation, and omnibus Chef 18.
 
 Only `suites:` and `provisioner:` are inherited from `kitchen.yml` via Test Kitchen's recursive
 merge; `platforms:` are matched by name and replaced wholesale, so a suite runs against whatever the
@@ -729,8 +806,27 @@ directly with no merge, so a hook fails with `password is a required option` if 
 only under `driver:`.
 
 Do not add a platform without confirming the Commercial Download API publishes chef-ice artifacts
-for it (`GET /<channel>/chef-ice/metadata?p=&pv=&m=` returns HTTP 400 if not). chef-ice publishes no
-macOS artifact, so the `mac_os_x` code paths are declared-but-untested.
+for it (`GET /<channel>/chef-ice/metadata?p=&pv=&m=` returns HTTP 400 if not). macOS is tested only
+by the `macos-latest` CI job (Apple Silicon, `stable` channel); no Vagrant/Dokken/EC2 config has a
+macOS platform.
+
+### macOS CI (`kitchen.proxy.yml` platform `macos-latest`)
+
+Mirrors `windows-latest`: a `pre_converge` hook installs omnibus Chef 18 from its DMG (guarded by
+`/opt/chef/bin/chef-client`), and `provisioner.chef_client_path` is pinned to
+`/opt/chef/bin/chef-client`. The pin is required: Kitchen's POSIX discovery tries
+`/usr/local/bin/chef-client` and `/opt/hab/pkgs/chef/chef-infra-client/*/*/bin/chef-client` before
+`/opt/chef/bin/chef-client`, and the runner's Habitat-based Chef Workstation populates `/opt/hab`.
+
+The test cookbook uses the resource's `stable` default on every platform. `multi-version` runs
+only in Dokken CI: its keep-one cleanup would touch Workstation's chef-infra-client dependency in
+the shared Habitat tree on the proxy runners.
+
+SSH is enabled with `launchctl load -w /System/Library/LaunchDaemons/ssh.plist`
+(`systemsetup -setremotelogin on` needs Full Disk Access). A non-interactive SSH shell on macOS has
+no `/usr/local/bin` in `PATH`, so the InSpec profiles, the idempotency step and the
+`remove-omnibus` hook call `/usr/local/bin/chef-client` by full path. InSpec's `package` resource
+queries Homebrew on macOS, so the profiles check `pkgutil --pkg-info` receipts instead.
 
 **`kitchen-ec2` has no built-in `opensuse` `Aws::StandardPlatform`.** An unrecognized platform name
 silently falls back to an Ubuntu AMI with no error, so `kitchen.ec2.yml`'s `opensuse-leap-16` pins an
@@ -787,12 +883,13 @@ top-level hook cannot skip a suite and would re-run every suite's recipe. That i
 older: a second pass sees the older missing, reinstalls it over the newer, and kills the chef-client
 process executing out of it (`Docker Exec (135)`).
 
-The hook has one `remote:` for Linux and one for Windows, discriminated by `excludes:`/`includes:`
-on platform name; both lists enumerate the same four Windows names — `windows-2022`, `windows-2025`,
-`windows-11`, `windows-latest` — spanning `kitchen.yml`, `kitchen.ec2.yml`, `kitchen.exec.yml` and
-`kitchen.proxy.yml`. A Windows platform missing from `excludes:` would silently get the Linux
-`sh -c` variant and fail. `localhost` (exec/proxy) is deliberately in neither list, so it receives
-the Linux variant.
+The hook has one `remote:` for Linux/macOS and one for Windows, discriminated by `excludes:`/`includes:`
+on platform name; both lists enumerate the same Windows names — `windows-2022`, `windows-2025`,
+`windows-11`, `windows-latest`, `windows-11-arm` — spanning `kitchen.yml`, `kitchen.ec2.yml` and
+`kitchen.proxy.yml`.
+A Windows platform missing from `excludes:` would silently get the Linux
+`sh -c` variant and fail. `localhost` and `macos-latest` (proxy) are deliberately in
+neither list, so they receive the Linux variant, which picks `/usr/local/bin/chef-client` on Darwin.
 
 Two things keep every other suite from needing a second pass, and both must hold:
 
@@ -804,12 +901,40 @@ Two things keep every other suite from needing a second pass, and both must hold
 
 ### CI Idempotency Checks
 
-`.github/workflows/integration.yml` runs both jobs across all five suites.
+`.github/workflows/integration.yml` runs Dokken, ubuntu, macOS and Windows jobs. The macOS job
+mirrors the ubuntu one, checking `/usr/local/bin/chef-client` resolves under `/opt/hab/pkgs` and
+excluding `multi-version` from the idempotency step only. All three non-Dokken jobs run the same six
+suites as Dokken; never drop a suite to get a job green.
+
+**Ubuntu `localhost` job (real runner as converge target).** `chef-workstation-enterprise` (which
+provides Kitchen and depends on `test-kitchen`) declares `Conflicts: chef-ice`, so it cannot live on
+the machine chef-ice is installed on, and removing it removes Kitchen. Kitchen therefore comes from
+Habitat on the runner: the workflow installs the Habitat CLI (its installer fetches `chef/hab`, so
+it needs the token) and then `chef/chef-test-kitchen-enterprise` with `--channel current`, the only
+channel that holds it (not `stable`), plus its companion `chef/chef-cli` (also `current` only).
+The Kitchen package bundles `test-kitchen`, `kitchen-chef-enterprise`, `kitchen-inspec`, `inspec-core`
+and `net-ssh` (the proxy driver and SSH transport) but not the `chef-cli` executable that the Policyfile
+provisioner needs ("cannot find the chef-cli executables or the chef/chef-cli hab package"); the step
+asserts the gems and `kitchen list` shows `Proxy ChefInfra Inspec Ssh`. Neither package depends on a
+chef-infra-client release, so nothing on this job needs the cleanup dependent skip beyond what the
+suites install. `test_user` logs in with an ephemeral ed25519 key (`machine_key`, `ssh_key` in
+`kitchen.proxy.yml`); `usermod -p '*'` is needed so sshd accepts a key login for a passwordless
+account. No `--force-conflicts` is needed or wanted on the omnibus install. macOS and Windows still
+use `machine_pass`.
+
+**macOS CA bundle workaround (CI only).** The chef-ice 19.4.46.1 macOS DMG is a product bug: the
+Habitat Ruby behind `/usr/local/bin/chef-client` has OpenSSL `DEFAULT_CERT_FILE` pointing at a
+non-existent `core/openssl/.../ssl/cert.pem` and the binstub sets no `SSL_CERT_FILE`, so every HTTPS
+call fails `certificate verify failed (unable to get local issuer certificate)` (proven in a VM;
+Linux is unaffected). The macOS second-run step and the `remove-omnibus` `post_converge` hook
+(Darwin only, `uname -s`) therefore export `SSL_CERT_FILE` read from the binlinked release's
+`RUNTIME_ENVIRONMENT`, fail loudly if the file is missing, and keep verification on. It is
+deliberately NOT worked around in cookbook runtime code. Remove it when the DMG is fixed upstream.
 
 - **Linux (Dokken)** — a second top-level `kitchen converge` would always re-bootstrap via
   kitchen-dokken's hardcoded `chef_binary: /opt/chef/bin/chef-client` regardless of what the first
   converge installed, so it can never validate real second-run idempotency. Instead the step
-  `docker exec`s the cookbook's own stable binlink (`/usr/bin/chef-client`, resolved to confirm it
+  `docker exec`s the cookbook's own stable binlink (`/bin/chef-client`, resolved to confirm it
   is Habitat-backed) and requires `0/N resources updated`. Excluded: `multi-version` only, which
   installs a different Habitat version every converge and is never idempotent by design.
 - **Windows (`kitchen.proxy.yml`, platform `windows-latest`)** — mirrors the Linux job: it invokes
@@ -822,8 +947,8 @@ Two things keep every other suite from needing a second pass, and both must hold
   `product_version: "18"`) regardless of what the first converge installed, so it can never validate
   real second-run idempotency.
 
-  Excluded: `multi-version` only — the same suite the Linux job excludes, and for the same reason
-  (it installs a different Habitat version on every converge and is never idempotent by design).
+  `multi-version` is excluded for the same reason as on Linux, and its verifier accounts for a
+  Workstation-owned release that cleanup must skip.
 
   `remove-omnibus` **is** checked here. Its `post_converge` hook has already completed the deferred
   omnibus removal by the time this step runs, so this run is what proves the end state actually
@@ -832,6 +957,67 @@ Two things keep every other suite from needing a second pass, and both must hold
   the same value Chef core's `chef_binary_path` default resolves to, so the scheduled task no longer
   flips on every converge. Do not reintroduce either exclusion to paper over a regression in that
   alignment; see "Scheduler Reconvergence".
+
+## A Release Counts Only With Its `IDENT`
+
+A Habitat release directory counts as installed only when it holds a regular (non-symlink) `IDENT`
+file (written by the Habitat package build, never by this stack). `hab_pkg_dirs` uses
+`Helpers#regular_ident?` (`!File.symlink?` and `File.file?`), matching migrate-ice's
+`installedHabChefClients` (`os.Lstat`, which also requires the `chef-client` launcher). The
+installer scripts (`-f`) still follow symlinks. It marks a usable release, not proof every file
+arrived.
+
+The early return in `action :install` compares the pin with the NEWEST complete release only
+(`hab_pkg_dirs(pkg).last`, newest in version-then-release order, nil-guarded when nothing is installed). The native package database or
+`hab pkg path` can report a version whose directory has no `IDENT` (an interrupted migration), and
+returning early there reports "up to date" while the verification never runs, so those sources are
+not consulted. Do not compare against *any* release (`.any?`): a rollback pin while a newer release
+exists must reach the install path so the binlink and schedulers are repointed. Do not
+reintroduce `current_installed_version` / `hab pkg list` here.
+
+Behaviour when the pinned version is registered but its release has no `IDENT` (verified per
+platform with the option-A builds):
+
+- **RPM** — repaired. `rpm -U --replacepkgs` re-runs `%post`; migrate-ice treats the release as
+  not installed, removes that exact incomplete directory and re-extracts it.
+- **macOS** — repaired. The `dmg_package` guard is the `IDENT`-aware release check, so the pkg is
+  reinstalled and its postinstall runs migrate-ice, which re-extracts the release.
+- **DEB** — repaired. `dpkg_package` sees the version registered and skips, so a guarded
+  `execute` runs `dpkg -i` on the same `.deb` (`DEBIAN_FRONTEND=noninteractive`), which re-runs
+  `postinst configure`; migrate-ice re-extracts the release.
+- **Windows** — repaired. `windows_package` sees the product registered and skips, so a guarded
+  `execute` runs `msiexec /i <msi> REINSTALL=ALL REINSTALLMODE=vamus` with the install properties
+  (`TARGETDIR=<windows_fs_root>\`, `CHEF_SKIP_OLD_RELEASE_REMOVAL=1`, conditional `CHEF_PRESERVE_OMNIBUS=1` /
+  `CHEF_SKIP_BINLINKING=1`), returns `[0, 3010]`. The MSI must carry the file name Windows
+  Installer recorded at install (`Helpers#windows_msi_package_name`, COM `ProductInfo(...,
+  'PackageName')`); a `remote_file` copies the download to that name when it differs. Verified on
+  the VM: another name → 1603 `SECREPAIR: Error determining package source type`; ProductCode-only
+  repair (`amus` or `mus`) → 1706 once the original MSI is gone; recorded name + `vamus` → 0.
+  Do not switch to a ProductCode-only repair or drop the staging step. `vamus` is what passed;
+  `amus` with the recorded name was not tried. Do not use `msiexec /fa`: in the tested invocation the
+  properties never reached the MSI execution and migrate-ice removed the older release. Do not
+  create an empty `IDENT`, which would hide an incomplete release. MSIs built before the
+  old-release-removal fix still delete older releases on upgrade (accepted, documented risk).
+
+## Release Order Is Version, Then Release
+
+`Helpers#hab_pkg_dirs` is the one place release order is decided; every consumer takes `.last` of it
+or filters it (`hab_pkg_dir_for` for `latest` and for a pin, `install`'s early return, `binlinks`,
+`Helpers#chef_client_hab_binary_path` for schedulers, `cleanup`'s retention, `hab_binary`).
+**Release order is version-then-release, matching `hab pkg list` (`PackageIdent::by_parts_cmp`); do
+not reintroduce timestamp-only sorting, and do not sort release directories anywhere else.** The two
+orders disagree when a lower version has a newer timestamp, e.g. a rebuild of 19.4.46 made after
+19.4.46.1: timestamp order would pick the rebuild as "newest", the early return would then accept
+a pin of 19.4.46, and `latest` and `cleanup` would keep the wrong release.
+
+`Helpers#hab_release_sort_key` follows habitat_core's `version_sort`: dot-separated numbers compare
+numerically (19.4.9 < 19.4.10), missing trailing numbers are zero (19.4.46 < 19.4.46.1), a version
+with an extension (`-alpha1`) ranks below the same numbers without one and extensions compare as text,
+then the release breaks ties. Habitat calls an unparseable version "less than" anything, which is not
+a total order; here such a directory gets a leading `0` in the key and sorts below every valid
+version without raising. It is deliberately not `Gem::Version`, which rejects extensions Habitat
+accepts (`1.0.0-rc.0`) and ranks prereleases differently. `spec/unit/libraries/helpers_spec.rb` pins the
+rules; the resource specs use an inverted-timestamp fixture.
 
 ## Local Dokken Testing (Apple Silicon)
 
@@ -849,9 +1035,14 @@ driver:
   platform: linux/amd64
 ```
 
-Revert before committing; GitHub Actions Linux runners are already x86_64. Because this repo sets
+Only force `linux/amd64` when specifically testing x86_64. CI otherwise uses native runners:
+`ubuntu-latest` for x86_64 and `ubuntu-24.04-arm` for ARM64 (AlmaLinux 9 and Ubuntu 24.04).
+Because this repo sets
 `KITCHEN_LOCAL_YAML` explicitly (bypassing the usual `kitchen.local.yml` auto-merge), temporary
 edits must go directly into `kitchen.dokken.yml`.
 
-`CHEF_LICENSE_KEY` is a public GitHub Actions repository **variable**, not a secret — retrieve it
-via `gh variable get CHEF_LICENSE_KEY --repo <owner>/<repo>`.
+`CHEF_LICENSE_KEY` and `HAB_AUTH_TOKEN` are GitHub Actions repository **secrets**, matching the
+destination repository (`chef/chef_client_updater_enterprise`), which has no `vars.CHEF_LICENSE_KEY`.
+Workflows read `secrets.CHEF_LICENSE_KEY` (reusable workflows get it through `secrets: inherit`) and
+there is no `gh` command that reads a secret back, so local runs take the key from the maintainer's
+own license file instead. Never write either value into `run:` text; pass it through `env:`.

@@ -6,7 +6,11 @@ driver:
   port: <%= ENV["machine_port"] %>
   username: <%= ENV["machine_user"] %>
   password: <%= ENV["machine_pass"] %>
+  ssh_key: <%= ENV["machine_key"] %>
 
+# The Ubuntu CI job authenticates with an ephemeral ssh_key (machine_key) and the
+# others with machine_pass; the unused one renders empty (nil).
+#
 # The proxy driver's own host/port/username/password (above) are injected into
 # the transport only by Kitchen::Driver::SSHBase#backcompat_merged_state, which
 # runs on the converge/verify path. `kitchen exec` (used by the CI "Habitat-
@@ -15,15 +19,42 @@ driver:
 # an unconfigured ssh transport gets password: nil and either dies outright or
 # — worse, on a non-TTY CI runner — crashes trying to interactively prompt for
 # one (Errno::ENOTTY). Configure the (default ssh) transport explicitly here so
-# every path has credentials; the windows-latest platform below does the same
-# for winrm.
+# every path has credentials, including when Kitchen selects WinRM for Windows.
 transport:
   username: <%= ENV["machine_user"] %>
   password: <%= ENV["machine_pass"] %>
+  ssh_key: <%= ENV["machine_key"] %>
   port: <%= ENV["machine_port"] %>
 
 platforms:
   - name: localhost
+    provisioner:
+      chef_client_path: /opt/chef/bin/chef-client
+    lifecycle:
+      pre_converge:
+        - remote: |
+            if [ -x /opt/chef/bin/chef-client ]; then
+              echo 'omnibus Chef Infra Client already present, skipping'
+            else
+              set -eu
+              key='<%= ENV.fetch('CHEF_LICENSE_KEY', nil) %>'
+              arch="$(uname -m)"
+              uri="https://chefdownload-commercial.chef.io/stable/chef/metadata?p=ubuntu&pv=24.04&m=$arch&v=18&direct=true&license_id=$key"
+              meta="$(curl -fsSL "$uri")"
+              url="$(echo "$meta" | grep -o '"url":"[^"]*"' | cut -d'"' -f4)"
+              deb=/tmp/chef-omnibus-18.deb
+              curl -fsSL -o "$deb" "$url"
+              sudo dpkg -i "$deb"
+              echo "installed omnibus Chef Infra Client"
+            fi
+  # GitHub's macOS runners are Apple Silicon, the only architecture chef-ice
+  # publishes for macOS. chef_client_path is pinned for the same reason as on
+  # windows-latest: Test Kitchen's POSIX discovery tries /usr/local/bin and
+  # /opt/hab/pkgs (where the runner's Habitat-based Chef Workstation lives) before
+  # /opt/chef, so without it the converge would not run from omnibus.
+  - name: macos-latest
+    provisioner:
+      chef_client_path: /opt/chef/bin/chef-client
     lifecycle:
       pre_converge:
         - remote: |
@@ -32,15 +63,22 @@ platforms:
             else
               set -euo pipefail
               key='<%= ENV.fetch('CHEF_LICENSE_KEY', nil) %>'
-              uri="https://chefdownload-commercial.chef.io/stable/chef/metadata?p=ubuntu&pv=24.04&m=x86_64&v=18&direct=true&license_id=$key"
+              arch="$(uname -m)"
+              case "$arch" in arm64) arch=aarch64 ;; esac
+              uri="https://chefdownload-commercial.chef.io/stable/chef/metadata?p=mac_os_x&pv=14&m=$arch&v=18&direct=true&license_id=$key"
               meta="$(curl -fsSL "$uri")"
               url="$(echo "$meta" | grep -o '"url":"[^"]*"' | cut -d'"' -f4)"
-              deb=/tmp/chef-omnibus-18.deb
-              curl -fsSL -o "$deb" "$url"
-              sudo dpkg -i --force-conflicts "$deb"
+              dmg=/tmp/chef-omnibus-18.dmg
+              mnt=/Volumes/chef-omnibus-18
+              curl -fsSL -o "$dmg" "$url"
+              sudo hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt"
+              pkg="$(ls "$mnt"/*.pkg | head -1)"
+              sudo installer -pkg "$pkg" -target /
+              sudo hdiutil detach "$mnt"
               echo "installed omnibus Chef Infra Client"
             fi
-  - name: windows-latest
+  - &windows_proxy
+    name: windows-latest
     provisioner:
       chef_client_path: C:\opscode\chef\bin\chef-client.bat
     lifecycle:
@@ -52,7 +90,13 @@ platforms:
               $ErrorActionPreference = 'Stop'
               $ProgressPreference = 'SilentlyContinue'
               $key = '<%= ENV.fetch('CHEF_LICENSE_KEY', nil) %>'
-              $uri = "https://chefdownload-commercial.chef.io/stable/chef/metadata?p=windows&pv=2019&m=x86_64&v=18&direct=true&license_id=$key"
+              $processor = Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1
+              $arch = switch ($processor.Architecture) {
+                12 { 'aarch64' }
+                9 { 'x86_64' }
+                default { throw "Unsupported Windows architecture: $_" }
+              }
+              $uri = "https://chefdownload-commercial.chef.io/stable/chef/metadata?p=windows&pv=2019&m=$arch&v=18&direct=true&license_id=$key"
               $meta = Invoke-RestMethod -UseBasicParsing -Uri $uri
               $msi = Join-Path $env:TEMP 'chef-omnibus-18.msi'
               Invoke-WebRequest -UseBasicParsing -Uri $meta.url -OutFile $msi
@@ -60,3 +104,5 @@ platforms:
               if ($p.ExitCode -ne 0) { throw "omnibus Chef install failed with exit code $($p.ExitCode)" }
               Write-Host "installed omnibus Chef Infra Client $($meta.version)"
             }
+  - <<: *windows_proxy
+    name: windows-11-arm

@@ -26,13 +26,14 @@ declare it directly.
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
 | `habitat_package` | String | `'chef/chef-infra-client'` | Habitat package identifier to resolve. Must be a bare `origin/name` ident. |
-| `version` | String | `'latest'` | Version to resolve. `'latest'` (any casing) resolves to the newest installed release; an explicit version resolves to that exact release, so an intentionally pinned/rolled-back version is not silently overridden by a newer one that happens to also be installed. |
+| `version` | String | `'latest'` | Version to resolve. `'latest'` (any casing) resolves to the newest installed release (highest version, then release timestamp, as `hab pkg list` orders them); an explicit version resolves to that exact release, so an intentionally pinned/rolled-back version is not silently overridden by a newer one that happens to also be installed. |
+| `windows_target_dir` | String | `FS_ROOT`, then `SystemDrive` | Windows Habitat drive root; automatically passed by `install` when explicitly configured. |
 
 ## How the binary path is resolved
 
 On Linux and macOS, the resolved path is the **fully-versioned Habitat path** (for example
 `/hab/pkgs/chef/chef-infra-client/19.3.15/20260601120000/bin/chef-client`), not the
-`/usr/bin/chef-client` binlink. Scheduler resources re-resolve `chef_binary_path` at every scheduled
+`/bin/chef-client` binlink. Scheduler resources re-resolve `chef_binary_path` at every scheduled
 invocation, running as root/SYSTEM, so a writable well-known symlink there would be a standing local
 privilege-escalation target between chef-client runs.
 
@@ -45,6 +46,9 @@ using any other value would leave the scheduled task permanently out of sync wit
 every converge that re-evaluated it would report the task as updated. When the shim does not name
 the resolved version (e.g. it's stale, or `manage_binlinks false` left nobody maintaining it), this
 resource logs a warning and falls back to the fully-versioned Habitat path instead.
+
+On a custom Windows drive, both the shim and package paths use the resolved Habitat root instead
+of `C:\`; see [Windows installation drive](install.md#windows-installation-drive).
 
 If no installed package resolves to a binary path at all (or the resolved path does not exist on
 disk), the action logs a warning and returns without touching any scheduler resource.

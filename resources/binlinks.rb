@@ -34,32 +34,22 @@ default_action :create
 action_class do
   include ChefClientUpdaterEnterprise::Helpers
 
-  def resolved_ident
+  # The release directory to binlink: the newest (highest version, then release) for
+  # version 'latest', else the newest of the requested version. Nil when nothing is installed.
+  def resolved_dir
     dirs = hab_pkg_dirs(new_resource.habitat_package)
     return if dirs.empty?
 
-    if new_resource.version == 'latest'
-      target_dir = dirs.last
-    else
-      target_dir = dirs.select { |d| hab_dir_version(d) == new_resource.version }.last
-      raise Chef::Exceptions::ValidationFailed,
+    hab_pkg_dir_for(new_resource.habitat_package, new_resource.version) ||
+      raise(Chef::Exceptions::ValidationFailed,
             "chef_client_updater_enterprise_binlinks: Requested version '#{new_resource.version}' " \
-            "not found in Habitat package store. Installed dirs: #{dirs.join(', ')}" unless target_dir
-    end
-
-    hab_ident_for_dir(new_resource.habitat_package, target_dir)
+            "not found in Habitat package store. Installed dirs: #{dirs.join(', ')}")
   end
 
-  # Directory `hab pkg binlink` is told (via --dest) to create the symlink/shim in.
-  # This MUST be passed explicitly to the `hab pkg binlink` command below: Habitat's
-  # own default binlink destination is platform-specific and does not match this
-  # cookbook's documented binlink locations (notably `/bin` on Linux, not `/usr/bin`).
-  # Relying on hab's default would silently binlink to the wrong directory.
-  #
-  # link_dir/link_dest were previously trivial one-line wrappers around
-  # chef_client_binlink_dir/chef_client_binlink_path with no behavior of their own;
-  # call the Helpers methods directly instead (mixed in above via `include
-  # ChefClientUpdaterEnterprise::Helpers`).
+  def resolved_ident
+    dir = resolved_dir
+    hab_ident_for_dir(new_resource.habitat_package, dir) if dir
+  end
 
   # True when `dest` is already a symlink pointing into the resolved package's
   # install directory. Used to make the binlink `execute` resource idempotent —
@@ -74,17 +64,6 @@ action_class do
   rescue Errno::ENOENT
     false
   end
-
-  # Windows equivalent of `binlink_current?`. Habitat's Windows binlink target
-  # is a generated `.bat` shim (not a true filesystem symlink)
-  def binlink_current_windows?(dest, ident)
-    return false unless ident
-    return false unless ::File.exist?(dest)
-
-    ::File.read(dest).include?("\\#{ident.tr('/', '\\')}\\")
-  rescue Errno::ENOENT
-    false
-  end
 end
 
 action :create do
@@ -92,7 +71,7 @@ action :create do
     dest = chef_client_binlink_path
 
     # Only remove a pre-existing stale destination when it is a *non-symlink* file
-    # (e.g. an old omnibus binary at /usr/bin/chef-client). `hab pkg binlink --force`
+    # (e.g. an old omnibus binary at /bin/chef-client). `hab pkg binlink --force`
     # already replaces a symlink whose target has changed on its own.
     file dest do
       action :delete
@@ -112,7 +91,7 @@ action :create do
         raise Chef::Exceptions::ValidationFailed,
               'chef_client_updater_enterprise_binlinks: No installed Habitat package found.' unless ident
 
-        "#{hab_binary} pkg binlink --force --dest #{chef_client_binlink_dir} #{ident} chef-client"
+        "#{hab_binary} pkg binlink --force #{ident} chef-client"
       }
       environment hab_env
       not_if { hab_pkg_dirs(new_resource.habitat_package).empty? }
@@ -121,7 +100,8 @@ action :create do
   end
 
   if windows?
-    directory 'C:\hab\bin' do
+    dest_dir = chef_client_binlink_dir
+    directory dest_dir do
       action :create
     end
 
@@ -130,28 +110,20 @@ action :create do
         ident = resolved_ident
         raise Chef::Exceptions::ValidationFailed,
               'chef_client_updater_enterprise_binlinks: No installed Habitat package found.' unless ident
-        "#{hab_binary} pkg binlink --force #{ident} chef-client.bat"
+        "\"#{hab_binary}\" pkg binlink --force #{ident} chef-client.bat"
       }
       environment hab_env
       not_if { hab_pkg_dirs(new_resource.habitat_package).empty? }
-      not_if { binlink_current_windows?(chef_client_binlink_path, resolved_ident) }
+      not_if { windows_binlink_targets?(chef_client_binlink_path, resolved_dir) }
     end
 
-    windows_path 'C:\hab\bin' do
+    windows_path dest_dir do
       action :add
       not_if do
-        current_path = begin
-          # LoadError is a ScriptError, not a StandardError, so it must be named
-          # explicitly — a bare `rescue StandardError` would let a missing
-          # win32/registry abort the converge instead of falling back to ENV.
-          require 'win32/registry' if windows?
-          ::Win32::Registry::HKEY_LOCAL_MACHINE.open(
-            'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-          ) { |reg| reg['path'] }
-                       rescue StandardError, LoadError
-                         ENV['PATH'].to_s
-        end
-        current_path.split(::File::PATH_SEPARATOR).any? { |p| p.casecmp('C:\hab\bin').zero? }
+        # `windows_path :add` never reports its nested env as up to date, so read the
+        # live Machine PATH ourselves, falling back to this process's PATH.
+        current_path = windows_machine_env('path') || ENV['PATH'].to_s
+        current_path.split(';').any? { |p| p.casecmp(dest_dir).zero? }
       end
     end
   end
