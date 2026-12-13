@@ -4,6 +4,8 @@ This file is used to list changes made in each version of the chef_client_update
 
 ## Unreleased
 
+## 0.4.0 (2026-12-13)
+
 - binlinks: the Linux binlink directory is `/bin` (was `/usr/bin`); `chef_client_binlink_path` and
   the scheduler resources follow it
 - install: new `windows_target_dir` property (shared by every resource) and `FS_ROOT` handling pick
